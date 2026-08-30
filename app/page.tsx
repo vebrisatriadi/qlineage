@@ -1,0 +1,1083 @@
+'use client';
+
+import { ChangeEvent, MouseEvent as ReactMouseEvent, WheelEvent as ReactWheelEvent, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import CodeMirror from '@uiw/react-codemirror';
+import { sql as sqlLanguage } from '@codemirror/lang-sql';
+import { foldService, HighlightStyle, syntaxHighlighting } from '@codemirror/language';
+import { tags } from '@lezer/highlight';
+import { EditorView } from '@codemirror/view';
+
+type NodeKind = 'source' | 'model' | 'cte' | 'subquery' | 'output';
+type JoinKind = 'from' | 'filter' | 'left' | 'inner' | 'cross' | 'right' | 'full';
+type ColumnInfo = { name: string; type: string; inferred: boolean };
+type FlowNode = { id: string; label: string; kind: NodeKind; sql: string; columns: number; fields: ColumnInfo[]; joinFields: string[]; row: number; x: number; y: number };
+type FlowEdge = { id: string; from: string; to: string; kind: JoinKind; condition?: string; joinColumns?: string[]; sourceAlias?: string };
+type ParseResult = { nodes: FlowNode[]; edges: FlowEdge[]; cteCount: number; joinCount: number };
+
+// Parser regression fixture; it is intentionally not loaded into the workspace.
+// eslint-disable-next-line @typescript-eslint/no-unused-vars
+const SAMPLE_SQL = `WITH RECURSIVE 
+-------------------------------------------------------------------
+-- LAYER 1: RECURSIVE GRAPH LINEAGE (BOM Breakdown)
+-------------------------------------------------------------------
+bom_lineage AS (
+  -- Anchor Member: Komponen Utama (Level 1)
+  SELECT 
+    parent_assembly_id, child_component_id, quantity_required,
+    1 AS bom_level,
+    CAST(parent_assembly_id AS STRING) || ' -> ' || CAST(child_component_id AS STRING) AS lineage_path
+  FROM manufacturing.bill_of_materials
+  WHERE parent_assembly_id = 'ASMB-EXECUTOR-9000'
+
+  UNION ALL
+
+  -- Recursive Member: Membuka Komponen di dalam Komponen (Sub-Assemblies)
+  SELECT 
+    child.parent_assembly_id, child.child_component_id,
+    parent.quantity_required * child.quantity_required,
+    parent.bom_level + 1,
+    parent.lineage_path || ' -> ' || CAST(child.child_component_id AS STRING)
+  FROM manufacturing.bill_of_materials child
+  INNER JOIN bom_lineage parent ON child.parent_assembly_id = parent.child_component_id
+  WHERE parent.bom_level < 6
+),
+
+-------------------------------------------------------------------
+-- LAYER 2: MASTER DATA & TRANSACTIONAL STAGING
+-------------------------------------------------------------------
+stg_components AS (SELECT component_id, component_name, category_id, vendor_id FROM catalog.components),
+stg_categories AS (SELECT category_id, category_name FROM catalog.categories),
+stg_vendors AS (SELECT vendor_id, vendor_name, country_id, credit_score FROM vendors.profiles),
+stg_countries AS (SELECT country_id, country_name, region_id FROM geography.countries),
+stg_regions AS (SELECT region_id, region_name FROM geography.regions),
+
+stg_po_headers AS (SELECT po_id, vendor_id, po_date, status_id FROM procurement.po_headers),
+stg_po_items AS (SELECT po_item_id, po_id, component_id, unit_price, qty_ordered FROM procurement.po_items),
+stg_po_status AS (SELECT status_id, status_name FROM procurement.po_statuses),
+
+stg_inventory AS (SELECT warehouse_id, component_id, stock_on_hand, stock_reserved FROM inventory.stocks),
+stg_warehouses AS (SELECT warehouse_id, warehouse_name, facility_id FROM inventory.warehouses),
+stg_facilities AS (SELECT facility_id, facility_name, zone_id FROM inventory.facilities),
+stg_zones AS (SELECT zone_id, zone_name FROM inventory.zones),
+
+-------------------------------------------------------------------
+-- LAYER 3: DEEP NESTED JOINS ACROSS DOMAINS
+-------------------------------------------------------------------
+flattened_component_lineage AS (
+  -- Join Komponen dengan Struktur BOM Rekursif + Vendor + Geografi
+  SELECT 
+    b.lineage_path, b.bom_level, b.quantity_required,
+    c.component_id, c.component_name,
+    cat.category_name,
+    v.vendor_name, v.credit_score,
+    cnt.country_name, reg.region_name
+  FROM bom_lineage b
+  INNER JOIN stg_components c ON b.child_component_id = c.component_id
+  INNER JOIN stg_categories cat ON c.category_id = cat.category_id
+  INNER JOIN stg_vendors v ON c.vendor_id = v.vendor_id
+  INNER JOIN stg_countries cnt ON v.country_id = cnt.country_id
+  INNER JOIN stg_regions reg ON cnt.region_id = reg.region_id
+),
+
+flattened_procurement AS (
+  -- Join Pengadaan & PO: Header -> Items -> Status
+  SELECT 
+    poi.component_id, poi.unit_price, poi.qty_ordered,
+    poh.po_date, pos.status_name
+  FROM stg_po_items poi
+  INNER JOIN stg_po_headers poh ON poi.po_id = poh.po_id
+  INNER JOIN stg_po_status pos ON poh.status_id = pos.status_id
+  WHERE pos.status_name IN ('APPROVED', 'RECEIVED')
+),
+
+flattened_inventory AS (
+  -- Join Gudang & Stok: Stock -> Warehouse -> Facility -> Zone
+  SELECT 
+    inv.component_id, inv.stock_on_hand, inv.stock_reserved,
+    wh.warehouse_name, fac.facility_name, zn.zone_name
+  FROM stg_inventory inv
+  INNER JOIN stg_warehouses wh ON inv.warehouse_id = wh.warehouse_id
+  INNER JOIN stg_facilities fac ON wh.facility_id = fac.facility_id
+  INNER JOIN stg_zones zn ON fac.zone_id = zn.zone_id
+),
+
+-------------------------------------------------------------------
+-- LAYER 4: CROSS-CHAIN CONSOLIDATION (Fact Integration)
+-------------------------------------------------------------------
+consolidated_supply_chain AS (
+  SELECT 
+    comp.lineage_path, comp.bom_level, comp.component_id, comp.component_name,
+    comp.category_name, comp.vendor_name, comp.region_name,
+    
+    -- Invetory Metrics
+    COALESCE(inv.stock_on_hand, 0) AS stock_on_hand,
+    COALESCE(inv.stock_reserved, 0) AS stock_reserved,
+    inv.facility_name, inv.zone_name,
+    
+    -- Procurement Metrics
+    proc.unit_price AS last_po_unit_price,
+    proc.qty_ordered AS last_po_qty,
+    proc.po_date,
+    
+    -- Risk Score Calculation
+    (comp.bom_level * 10) + (100 - comp.credit_score) AS risk_index
+  FROM flattened_component_lineage comp
+  LEFT JOIN flattened_inventory inv ON comp.component_id = inv.component_id
+  LEFT JOIN flattened_procurement proc ON comp.component_id = proc.component_id
+)
+
+-------------------------------------------------------------------
+-- FINAL EXPOSURE
+-------------------------------------------------------------------
+SELECT 
+  lineage_path, bom_level, component_name, category_name, vendor_name,
+  stock_on_hand, stock_reserved, last_po_unit_price,
+  risk_index,
+  DENSE_RANK() OVER (PARTITION BY bom_level ORDER BY risk_index DESC) AS highest_risk_rank
+FROM consolidated_supply_chain
+WHERE stock_on_hand < (stock_reserved * 1.5)
+ORDER BY bom_level ASC, risk_index DESC;`;
+
+const sqlEditorTheme = EditorView.theme({
+  '&': { height: '100%', backgroundColor: '#fbfcfa', color: '#35423a' },
+  '.cm-content': { padding: '13px 12px 80px 18px', caretColor: '#244c38', fontFamily: 'var(--font-geist-mono), SFMono-Regular, Consolas, monospace', fontSize: '12px', lineHeight: '21px' },
+  '.cm-gutters': { backgroundColor: '#f5f7f4', color: '#9aa39d', borderRight: '1px solid #ebeeeb', paddingTop: '0', fontFamily: 'var(--font-geist-mono), SFMono-Regular, Consolas, monospace', fontSize: '12px', lineHeight: '21px' },
+  '.cm-lineNumbers .cm-gutterElement': { minWidth: '34px', padding: '0 8px 0 6px', lineHeight: '21px', textAlign: 'right' },
+  '.cm-line': { lineHeight: '21px' },
+  '.cm-activeLine, .cm-activeLineGutter': { backgroundColor: '#eff5f0' },
+  '.cm-selectionBackground': { backgroundColor: '#cde2d4 !important' },
+  '&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground': { backgroundColor: '#cde2d4 !important' },
+  '.cm-content ::selection': { backgroundColor: '#cde2d4 !important' },
+  '.cm-matchingBracket': { backgroundColor: '#dfeee4', outline: '1px solid #9ab8a3' },
+  '.cm-tooltip': { border: '1px solid #d9e1dc', borderRadius: '6px', boxShadow: '0 8px 20px rgba(31, 48, 38, .12)' },
+});
+
+const sqlEditorDarkTheme = EditorView.theme({
+  '&': {
+    backgroundColor: '#111813',
+    color: '#d7e4da',
+  },
+  '.cm-content': {
+    caretColor: '#d7f1df',
+  },
+  '.cm-cursor, .cm-dropCursor': {
+    borderLeftColor: '#d7f1df',
+  },
+  '.cm-gutters': {
+    backgroundColor: '#151e18',
+    color: '#829087',
+    borderRightColor: '#29362e',
+  },
+  '.cm-activeLine, .cm-activeLineGutter': {
+    backgroundColor: '#1d2921',
+  },
+  '.cm-selectionBackground, &.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground': {
+    backgroundColor: '#42664f !important',
+  },
+  '.cm-matchingBracket': {
+    backgroundColor: '#31543e',
+    outlineColor: '#71a283',
+  },
+}, { dark: true });
+
+const sqlEditorDarkHighlight = HighlightStyle.define([
+  { tag: tags.keyword, color: '#d7a8ef' },
+  { tag: [tags.name, tags.propertyName], color: '#f29b9c' },
+  { tag: [tags.function(tags.variableName), tags.labelName], color: '#8ac8f1' },
+  { tag: [tags.typeName, tags.number, tags.className, tags.namespace], color: '#e4c77c' },
+  { tag: [tags.operator, tags.operatorKeyword], color: '#9ed2c0' },
+  { tag: [tags.string, tags.special(tags.string)], color: '#a9ce84' },
+  { tag: [tags.comment, tags.meta], color: '#809087' },
+  { tag: tags.invalid, color: '#f6c7c2' },
+]);
+
+function matchingSqlParen(sql: string, open: number) {
+  let depth = 1, quote = '', lineComment = false, blockComment = false;
+  for (let index = open + 1; index < sql.length; index++) {
+    const char = sql[index], next = sql[index + 1];
+    if (lineComment) { if (char === '\n') lineComment = false; continue; }
+    if (blockComment) { if (char === '*' && next === '/') { blockComment = false; index++; } continue; }
+    if (quote) {
+      if (char === quote && next === quote) { index++; continue; }
+      if (char === quote && sql[index - 1] !== '\\') quote = '';
+      continue;
+    }
+    if (char === '-' && next === '-') { lineComment = true; index++; continue; }
+    if (char === '/' && next === '*') { blockComment = true; index++; continue; }
+    if (char === "'" || char === '"' || char === '`') { quote = char; continue; }
+    if (char === '(') depth++;
+    if (char === ')' && --depth === 0) return index;
+  }
+  return -1;
+}
+
+function selectFoldEnd(sql: string, start: number) {
+  let depth = 0, quote = '', lineComment = false, blockComment = false;
+  for (let index = start; index < sql.length; index++) {
+    const char = sql[index], next = sql[index + 1];
+    if (lineComment) { if (char === '\n') lineComment = false; continue; }
+    if (blockComment) { if (char === '*' && next === '/') { blockComment = false; index++; } continue; }
+    if (quote) {
+      if (char === quote && next === quote) { index++; continue; }
+      if (char === quote && sql[index - 1] !== '\\') quote = '';
+      continue;
+    }
+    if (char === '-' && next === '-') { lineComment = true; index++; continue; }
+    if (char === '/' && next === '*') { blockComment = true; index++; continue; }
+    if (char === "'" || char === '"' || char === '`') { quote = char; continue; }
+    if (char === '(') depth++;
+    if (char === ')') { if (depth === 0) return index; depth--; }
+    if (char === ';' && depth === 0) return index;
+  }
+  return sql.length;
+}
+
+const sqlFoldCache = new WeakMap<object, Map<number, { from: number; to: number }>>();
+const sqlFoldExtension = foldService.of((state, lineStart, lineEnd) => {
+  let ranges = sqlFoldCache.get(state.doc);
+  if (!ranges) {
+    ranges = new Map();
+    const sql = state.doc.toString();
+    for (let lineNumber = 1; lineNumber <= state.doc.lines; lineNumber++) {
+      const line = state.doc.line(lineNumber);
+      const code = line.text.replace(/--.*$/, '');
+      const cte = /\b[\w"`-]+\s+as\s*\(/i.exec(code);
+      if (cte) {
+        const relativeOpen = cte.index + cte[0].lastIndexOf('(');
+        const close = matchingSqlParen(sql, line.from + relativeOpen);
+        if (close > line.to + 1) ranges.set(line.from, { from: line.to, to: close });
+        continue;
+      }
+      const select = /\bselect\b/i.exec(code);
+      if (select) {
+        const end = selectFoldEnd(sql, line.from + select.index + select[0].length);
+        if (end > line.to + 1) ranges.set(line.from, { from: line.to, to: end });
+      }
+    }
+    sqlFoldCache.set(state.doc, ranges);
+  }
+  return ranges.get(lineStart) || (lineEnd !== lineStart ? ranges.get(state.doc.lineAt(lineStart).from) : null) || null;
+});
+
+const sqlEditorExtensions = [sqlLanguage(), sqlFoldExtension, sqlEditorTheme];
+
+function cleanName(value: string) { return value.replace(/["'`]/g, '').trim(); }
+
+function breakableIdentifier(value: string) { return value.replace(/_/g, '_\u200b'); }
+
+function lineNumberAt(sql: string, index: number) { return sql.slice(0, index).split('\n').length; }
+
+function maskDbtTemplate(sql: string) {
+  let output = '';
+  let index = 0;
+  while (index < sql.length) {
+    const opener = sql.slice(index, index + 2);
+    if (opener !== '{{' && opener !== '{%') {
+      output += sql[index];
+      index += 1;
+      continue;
+    }
+
+    const closers = [opener === '{{' ? '}}' : '%}'];
+    let cursor = index + 2;
+    while (cursor < sql.length && closers.length) {
+      const token = sql.slice(cursor, cursor + 2);
+      if (token === '{{' || token === '{%') {
+        closers.push(token === '{{' ? '}}' : '%}');
+        cursor += 2;
+      } else if (token === closers.at(-1)) {
+        closers.pop();
+        cursor += 2;
+      } else {
+        cursor += 1;
+      }
+    }
+    output += sql.slice(index, cursor).replace(/[^\n]/g, ' ');
+    index = cursor;
+  }
+  return output;
+}
+
+function validateSql(sql: string) {
+  const errors: string[] = [];
+  const cleaned = stripSqlComments(maskDbtTemplate(sql));
+  if (!cleaned.trim()) return ['SQL cannot be empty.'];
+  if (!/\bselect\b/i.test(cleaned)) errors.push('No SELECT statement was found.');
+
+  let depth = 0, quote = '';
+  for (let index = 0; index < cleaned.length; index++) {
+    const char = cleaned[index];
+    if ((char === "'" || char === '"') && cleaned[index - 1] !== '\\') quote = quote === char ? '' : quote || char;
+    if (quote) continue;
+    if (char === '(') depth++;
+    if (char === ')') { depth--; if (depth < 0) { errors.push(`Line ${lineNumberAt(cleaned, index)}: unmatched ')' character.`); depth = 0; } }
+  }
+  if (quote) errors.push('Unterminated string literal.');
+  if (depth > 0) errors.push(`${depth} opening parenthesis${depth > 1 ? 'es are' : ' is'} not closed.`);
+
+  const danglingComma = cleaned.match(/\bselect\s*,|,\s*\bfrom\b/i);
+  if (danglingComma && danglingComma.index !== undefined) errors.push(`Line ${lineNumberAt(cleaned, danglingComma.index)}: dangling comma in the SELECT list.`);
+
+  const joinRegex = /\b(?:(natural)\s+)?(?:(left|right|full|inner|cross)\s+)?join\s+[^\s(,]+/gi;
+  let join: RegExpExecArray | null;
+  while ((join = joinRegex.exec(cleaned))) {
+    const tail = cleaned.slice(joinRegex.lastIndex, joinRegex.lastIndex + 420);
+    const clause = tail.split(/\b(?:natural\s+)?(?:left|right|full|inner|cross)?\s*join\b|\bwhere\b|\bgroup\b|\border\b|\bhaving\b|\bqualify\b|\bwindow\b|\bunion\b/i)[0];
+    if (!join[1] && join[2]?.toLowerCase() !== 'cross' && !/\b(on|using)\b/i.test(clause)) errors.push(`Line ${lineNumberAt(cleaned, join.index)}: JOIN requires an ON or USING clause.`);
+  }
+
+  if (/\bwith\b/i.test(cleaned) && !/\bwith\s+(?:recursive\s+)?(?:[\w$.-]+|"[^"]+"|`[^`]+`)(?:\s*\([^)]*\))?\s+as\s+(?:(?:not\s+)?materialized\s+)?\(/i.test(cleaned)) errors.push('A CTE after WITH must use the name AS (...) pattern.');
+  return [...new Set(errors)].slice(0, 5);
+}
+
+function stripSqlComments(sql: string) {
+  let output = '';
+  let quote = '';
+  let lineComment = false;
+  let blockComment = false;
+
+  for (let index = 0; index < sql.length; index += 1) {
+    const char = sql[index];
+    const next = sql[index + 1];
+
+    if (lineComment) {
+      if (char === '\n') {
+        lineComment = false;
+        output += '\n';
+      } else {
+        output += ' ';
+      }
+      continue;
+    }
+
+    if (blockComment) {
+      if (char === '*' && next === '/') {
+        output += '  ';
+        index += 1;
+        blockComment = false;
+      } else {
+        output += char === '\n' ? '\n' : ' ';
+      }
+      continue;
+    }
+
+    if (quote) {
+      output += char;
+      if (char === quote && next === quote) {
+        output += next;
+        index += 1;
+      } else if (char === quote && sql[index - 1] !== '\\') {
+        quote = '';
+      }
+      continue;
+    }
+
+    if (char === '-' && next === '-') {
+      output += '  ';
+      index += 1;
+      lineComment = true;
+      continue;
+    }
+    if (char === '/' && next === '*') {
+      output += '  ';
+      index += 1;
+      blockComment = true;
+      continue;
+    }
+    if (char === "'" || char === '"' || char === '`') quote = char;
+    output += char;
+  }
+
+  return output;
+}
+
+function topLevelSelectList(sql: string) {
+  const statement = stripSqlComments(sql);
+  let depth = 0;
+  let quote = '';
+  let selectEnd = -1;
+
+  for (let index = 0; index < statement.length; index += 1) {
+    const char = statement[index];
+    const next = statement[index + 1];
+    if (quote) {
+      if (char === quote && next === quote) index += 1;
+      else if (char === quote && statement[index - 1] !== '\\') quote = '';
+      continue;
+    }
+    if (char === "'" || char === '"' || char === '`') { quote = char; continue; }
+    if (char === '(') { depth += 1; continue; }
+    if (char === ')') { depth = Math.max(0, depth - 1); continue; }
+    if (depth !== 0) continue;
+
+    if (selectEnd < 0 && statement.slice(index).match(/^select\b/i)) {
+      selectEnd = index + 6;
+      index += 5;
+      continue;
+    }
+    if (selectEnd >= 0 && statement.slice(index).match(/^from\b/i)) return statement.slice(selectEnd, index);
+  }
+  return selectEnd >= 0 ? statement.slice(selectEnd).replace(/;\s*$/, '') : '';
+}
+
+function topLevelSetBranches(sql: string) {
+  const statement = stripSqlComments(sql);
+  const branches: string[] = [];
+  let depth = 0;
+  let quote = '';
+  let start = 0;
+
+  for (let index = 0; index < statement.length; index += 1) {
+    const char = statement[index];
+    const next = statement[index + 1];
+    if (quote) {
+      if (char === quote && next === quote) index += 1;
+      else if (char === quote && statement[index - 1] !== '\\') quote = '';
+      continue;
+    }
+    if (char === "'" || char === '"' || char === '`') { quote = char; continue; }
+    if (char === '(') { depth += 1; continue; }
+    if (char === ')') { depth = Math.max(0, depth - 1); continue; }
+    if (depth !== 0) continue;
+
+    const operator = statement.slice(index).match(/^(union|intersect|except)\b(?:\s+(?:all|distinct)\b)?/i);
+    if (!operator) continue;
+    const branch = statement.slice(start, index).trim();
+    if (branch) branches.push(branch);
+    index += operator[0].length - 1;
+    start = index + 1;
+  }
+
+  const lastBranch = statement.slice(start).trim();
+  if (lastBranch) branches.push(lastBranch);
+  return branches.length ? branches : [statement];
+}
+
+function splitSelectExpressions(selectList: string) {
+  const expressions: string[] = [];
+  let depth = 0, quote = '', start = 0;
+  for (let i = 0; i <= selectList.length; i++) {
+    const char = selectList[i] || ',';
+    if ((char === "'" || char === '"' || char === '`') && selectList[i - 1] !== '\\') quote = quote === char ? '' : quote || char;
+    if (quote) continue;
+    if (char === '(') depth++;
+    if (char === ')') depth--;
+    if (char === ',' && depth === 0) { expressions.push(selectList.slice(start, i).trim()); start = i + 1; }
+  }
+  return expressions.filter(Boolean);
+}
+
+function unqualifiedProjectionColumns(selectList: string) {
+  const keywords = new Set(['all', 'as', 'asc', 'case', 'current_date', 'current_timestamp', 'date', 'decimal', 'desc', 'distinct', 'else', 'end', 'false', 'float', 'following', 'int', 'integer', 'interval', 'null', 'numeric', 'over', 'partition', 'preceding', 'rows', 'string', 'struct', 'then', 'timestamp', 'true', 'unbounded', 'when']);
+  const names = new Set<string>();
+  splitSelectExpressions(selectList).forEach((expression) => {
+    if (/^(?:(?:distinct|all)\s+)?\*(?:\s+(?:exclude|except|replace|rename|ilike)\b|\s*$)/i.test(expression)) { names.add('*'); return; }
+    const withoutAlias = expression.replace(/\s+as\s+(?:[\w$-]+|"[^"]+"|`[^`]+`)\s*$/i, '');
+    const sanitized = withoutAlias.replace(/'(?:''|[^'])*'/g, ' ');
+    const token = /"(?:[^"]|"")+"|`[^`]+`|\b[A-Za-z_][\w$]*\b/g;
+    let match: RegExpExecArray | null;
+    while ((match = token.exec(sanitized))) {
+      const name = cleanName(match[0]);
+      if (/^\s*\(/.test(sanitized.slice(token.lastIndex)) || keywords.has(name.toLowerCase())) continue;
+      names.add(name);
+    }
+  });
+  return [...names];
+}
+
+function selectFields(sql: string): ColumnInfo[] {
+  const selectList = topLevelSelectList(sql);
+  if (!selectList.trim()) return [];
+  return splitSelectExpressions(selectList).map((expression, index) => {
+    const alias = expression.match(/\s+as\s+([\w"`-]+)\s*$/i)?.[1];
+    const wildcard = /^(?:(?:distinct|all)\s+)?(?:[\w"`-]+\.)?\*(?:\s+(?:exclude|except|replace|rename|ilike)\b|\s*$)/i.test(expression);
+    const normalizedExpression = expression.replace(/^(?:distinct|all)\s+/i, '').replace(/^top\s*(?:\(\s*\d+\s*\)|\d+)\s+(?:percent\s+)?(?:with\s+ties\s+)?/i, '');
+    const fallback = normalizedExpression.replace(/\s+/g, ' ').split('.').pop()?.replace(/["`]/g, '').trim() || `column_${index + 1}`;
+    const name = wildcard ? '*' : cleanName(alias || fallback).replace(/\)$/, '');
+    const cast = expression.match(/::\s*([\w\s]+?)(?:\s|$|\)|,)/i)?.[1]?.trim() || expression.match(/\bcast\s*\([\s\S]*?\s+as\s+([\w\s]+?)\)/i)?.[1]?.trim();
+    let type = cast?.toUpperCase();
+    if (!type && /\bcount\s*\(/i.test(expression)) type = 'BIGINT';
+    if (!type && /\b(sum|avg)\s*\(/i.test(expression)) type = 'DECIMAL';
+    if (!type && /\bdate_trunc\s*\(/i.test(expression)) type = 'TIMESTAMP';
+    if (!type && /\b(case|coalesce)\b/i.test(expression) && /'[^']*'/.test(expression)) type = 'VARCHAR';
+    if (!type && /^\d+$/.test(expression)) type = 'INTEGER';
+    if (!type && /^\d+\.\d+$/.test(expression)) type = 'DECIMAL';
+    if (!type && /^'[^']*'$/.test(expression)) type = 'VARCHAR';
+    return { name, type: type || 'UNKNOWN', inferred: Boolean(type) };
+  });
+}
+
+function extractCtes(sql: string) {
+  const cleaned = stripSqlComments(sql.replace(/\{%-?[\s\S]*?-?%\}/g, ' ').replace(/\{\{\s*config[\s\S]*?\}\}/gi, ' '));
+  const withIndex = cleaned.search(/\bwith\b/i);
+  if (withIndex < 0) return { ctes: [] as { name: string; body: string }[], finalSql: cleaned };
+  const ctes: { name: string; body: string }[] = [];
+  let cursor = withIndex + 4;
+  const recursive = cleaned.slice(cursor).match(/^\s*recursive\b/i);
+  if (recursive) cursor += recursive[0].length;
+  while (cursor < cleaned.length) {
+    while (/[\s,]/.test(cleaned[cursor] ?? '')) cursor++;
+    const match = cleaned.slice(cursor).match(/^((?:[\w$.-]+|"[^"]+"|`[^`]+`))(?:\s*\([^)]*\))?\s+as\s+(?:(?:not\s+)?materialized\s+)?\(/i);
+    if (!match) break;
+    const name = cleanName(match[1]);
+    const open = cursor + match[0].lastIndexOf('(');
+    let depth = 1, quote = '', i = open + 1;
+    for (; i < cleaned.length && depth > 0; i++) {
+      const char = cleaned[i];
+      if ((char === "'" || char === '"') && cleaned[i - 1] !== '\\') quote = quote === char ? '' : quote || char;
+      if (quote) continue;
+      if (char === '(') depth++;
+      if (char === ')') depth--;
+    }
+    ctes.push({ name, body: cleaned.slice(open + 1, i - 1).trim() });
+    cursor = i;
+    if (!cleaned.slice(cursor).match(/^\s*,/)) break;
+  }
+  return { ctes, finalSql: cleaned.slice(cursor).replace(/^\s*,/, '').trim() };
+}
+
+function maskSubqueries(sql: string, createId: () => string) {
+  const definitions: { id: string; label: string; sql: string; type: 'relation' | 'filter'; operator: string }[] = [];
+  const relation = /\b(from|(?:(left|right|full|inner|cross)\s+)?join|in|exists)\s*\(/gi;
+  let match: RegExpExecArray | null, cursor = 0, masked = '';
+  while ((match = relation.exec(sql))) {
+    const open = relation.lastIndex - 1;
+    let depth = 1, quote = '', index = open + 1;
+    for (; index < sql.length && depth > 0; index++) {
+      const char = sql[index];
+      if ((char === "'" || char === '"') && sql[index - 1] !== '\\') quote = quote === char ? '' : quote || char;
+      if (quote) continue;
+      if (char === '(') depth++;
+      if (char === ')') depth--;
+    }
+    const body = sql.slice(open + 1, index - 1).trim();
+    if (!/^\s*(select|with)\b/i.test(body)) continue;
+    const id = createId();
+    const operator = match[1].toLowerCase();
+    const type = /^(in|exists)$/.test(operator) ? 'filter' : 'relation';
+    const alias = sql.slice(index).match(/^\s+(?:as\s+)?([\w"`-]+)/i)?.[1];
+    const number = id.match(/(\d+)$/)?.[1] || String(definitions.length + 1);
+    definitions.push({ id, label: type === 'filter' ? `${operator.toUpperCase()} subquery ${number}` : alias ? `${cleanName(alias)} (subquery)` : `Subquery ${number}`, sql: body, type, operator });
+    masked += sql.slice(cursor, open) + id;
+    cursor = index;
+    relation.lastIndex = index;
+  }
+  return { masked: masked + sql.slice(cursor), definitions };
+}
+
+function referencedColumns(sql: string, ref: { name: string; alias?: string }, scopeRefs: { name: string }[]) {
+  const names = new Set<string>();
+  const targetName = ref.name.toLowerCase();
+  const branches = topLevelSetBranches(sql);
+
+  branches.forEach((branch) => {
+    const branchRefs = references(branch);
+    const matchingRefs = branchRefs.filter((branchRef) => branchRef.name.toLowerCase() === targetName);
+    if (!matchingRefs.length) return;
+    const selectList = topLevelSelectList(branch);
+    const fieldsBeforeBranch = names.size;
+    const aliases = new Set(matchingRefs.map((branchRef) => cleanName(branchRef.alias || branchRef.name.split('.').pop() || branchRef.name)));
+    aliases.add(cleanName(ref.alias || ref.name.split('.').pop() || ref.name));
+    aliases.forEach((alias) => {
+      const escaped = alias.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const qualified = new RegExp(`\\b${escaped}\\.([\\w"\`-]+|\\*)`, 'gi');
+      let match: RegExpExecArray | null;
+      while ((match = qualified.exec(selectList))) names.add(cleanName(match[1]));
+    });
+    if (/(?:^|,)\s*(?:distinct\s+)?\*(?=\s*(?:,|$))/i.test(selectList)) names.add('*');
+    if (branchRefs.length === 1 && names.size === fieldsBeforeBranch) unqualifiedProjectionColumns(selectList).forEach((name) => names.add(name));
+  });
+
+  if (!names.size && scopeRefs.length === 1) unqualifiedProjectionColumns(topLevelSelectList(sql)).forEach((name) => names.add(name));
+  return [...names].map((name) => ({ name, type: 'UNKNOWN', inferred: false }));
+}
+
+function joinColumns(condition?: string) {
+  if (!condition) return [];
+  const columns = new Set<string>();
+  const comparison = /([\w"`-]+\.[\w"`-]+)\s*(?:=|<=>|is\s+not\s+distinct\s+from)\s*([\w"`-]+\.[\w"`-]+)/gi;
+  let match: RegExpExecArray | null;
+  while ((match = comparison.exec(condition))) columns.add(`${match[1]} = ${match[2]}`);
+  return [...columns];
+}
+
+function joinColumnNames(condition?: string, alias?: string, excludeAlias = false) {
+  if (!condition) return [];
+  const columns = new Set<string>();
+  const aliases = new Set((alias || '').replace(/["`]/g, '').toLowerCase().split('.'));
+  const qualified = /([\w"`-]+)\.([\w"`-]+)/g;
+  let match: RegExpExecArray | null;
+  while ((match = qualified.exec(condition))) {
+    const matchesAlias = aliases.has(cleanName(match[1]).toLowerCase());
+    if ((!excludeAlias && matchesAlias) || (excludeAlias && !matchesAlias)) columns.add(cleanName(match[2]));
+  }
+  return [...columns];
+}
+
+function joinFieldLabels(condition?: string, alias?: string) {
+  if (!condition) return [];
+  const names = joinColumnNames(condition, alias);
+  const equalityFields = new Set<string>();
+  const aliases = new Set((alias || '').replace(/["`]/g, '').toLowerCase().split('.'));
+  const comparison = /([\w"`-]+)\.([\w"`-]+)\s*(?:=|<=>|is\s+not\s+distinct\s+from)\s*([\w"`-]+)\.([\w"`-]+)/gi;
+  let match: RegExpExecArray | null;
+  while ((match = comparison.exec(condition))) {
+    if (aliases.has(cleanName(match[1]).toLowerCase())) equalityFields.add(cleanName(match[2]).toLowerCase());
+    if (aliases.has(cleanName(match[3]).toLowerCase())) equalityFields.add(cleanName(match[4]).toLowerCase());
+  }
+  const isTimeWindow = /\bbetween\b|\binterval\b/i.test(condition);
+  return names.map((name) => equalityFields.has(name.toLowerCase()) ? `key ${name}` : `${isTimeWindow ? 'time' : 'range'} ${name}`);
+}
+
+function references(sql: string, subqueries = new Map<string, { label: string; sql: string }>()) {
+  const refs: { name: string; alias?: string; kind: NodeKind; join: JoinKind; condition?: string; joinColumns?: string[] }[] = [];
+  const dbt = new Map<string, { name: string; kind: NodeKind }>();
+  let normalized = sql.replace(/--.*$/gm, ' ').replace(/\/\*[\s\S]*?\*\//g, ' ');
+  normalized = normalized.replace(/\{\{\s*ref\s*\(\s*([^)]*?)\s*\)\s*\}\}/gi, (_, argumentsText: string) => {
+    const names = [...argumentsText.matchAll(/['"]([^'"]+)['"]/g)].map((match) => match[1]);
+    const name = names.at(-1);
+    if (!name) return 'dbt_unknown_ref';
+    const token = `dbt_ref_${dbt.size}`;
+    dbt.set(token, { name, kind: 'model' });
+    return token;
+  });
+  normalized = normalized.replace(/\{\{\s*source\s*\(\s*([^)]*?)\s*\)\s*\}\}/gi, (_, argumentsText: string) => {
+    const names = [...argumentsText.matchAll(/['"]([^'"]+)['"]/g)].map((match) => match[1]);
+    if (names.length < 2) return 'dbt_unknown_source';
+    const token = `dbt_source_${dbt.size}`;
+    dbt.set(token, { name: `${names[0]}.${names[1]}`, kind: 'source' });
+    return token;
+  });
+  const regex = /\b(from|(?:(?:left|right|full|inner|cross)(?:\s+(?:outer|semi|anti))?\s+)?join)\s+(@[^\s,;)]+|(?:`[^`]+`|"(?:[^"]|"")+"|[\w$-]+)(?:\.(?:`[^`]+`|"(?:[^"]|"")+"|[\w$-]+))*)(?:\s+(?:as\s+)?(?!(?:at|before|changes|for|tablesample|on|using|left|right|full|inner|outer|semi|anti|cross|join|where|group|order|having|qualify|window|limit|union)\b)([\w"`-]+))?/gi;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(normalized))) {
+    const rawToken = match[2];
+    const raw = cleanName(rawToken);
+    if (/^(select|unnest|lateral|flatten|table|values|generator)$/i.test(raw)) continue;
+    const token = dbt.get(raw);
+    const isFileBackedSource = /^(?:delta|parquet|orc|avro|json|csv|text|binaryfile)\.`/i.test(rawToken);
+    const operator = match[1].toLowerCase();
+    const joinWord = operator.match(/\b(left|right|full|inner|cross)\b/)?.[1];
+    const join = operator === 'from' ? 'from' : ((joinWord || 'inner') as JoinKind);
+    const tail = normalized.slice(regex.lastIndex, regex.lastIndex + 1200);
+    const usingMatch = join === 'from' || join === 'cross' ? undefined : tail.match(/\busing\s*\(([^)]*)\)/i);
+    const condition = join === 'from' || join === 'cross' ? undefined : tail.match(/\bon\s+([\s\S]*?)(?=\b(?:natural\s+)?(?:left|right|full|inner|cross)?(?:\s+(?:outer|semi|anti))?\s*join\b|\bwhere\b|\bgroup\b|\border\b|\bhaving\b|\bqualify\b|\bwindow\b|\bunion\b|\blimit\b|;|$)/i)?.[1]?.trim() || (usingMatch ? `USING (${usingMatch[1].trim()})` : undefined);
+    const joinColumns = usingMatch?.[1].split(',').map(cleanName).filter(Boolean);
+    refs.push({ name: token?.name || raw, alias: match[3] ? cleanName(match[3]) : undefined, kind: token?.kind || (isFileBackedSource ? 'source' : subqueries.has(raw) ? 'subquery' : 'cte'), join, condition, joinColumns });
+  }
+  return refs;
+}
+
+function parseSql(sql: string): ParseResult {
+  if (!sql.trim()) return { nodes: [], edges: [], cteCount: 0, joinCount: 0 };
+  const { ctes, finalSql } = extractCtes(sql);
+  const cteNames = new Set(ctes.map((cte) => cte.name.toLowerCase()));
+  const rawEdges: Omit<FlowEdge, 'id'>[] = [];
+  const joinConditionsByTarget = new Map<string, { condition: string; joinColumns?: string[] }[]>();
+  const external = new Map<string, NodeKind>();
+  const externalFields = new Map<string, ColumnInfo[]>();
+  const aliasesByNode = new Map<string, Set<string>>();
+  const subqueries = new Map<string, { label: string; sql: string }>();
+  let subquerySequence = 0;
+  const collect = (body: string, target: string) => {
+    const { masked, definitions } = maskSubqueries(body, () => `__subquery_${subquerySequence++}`);
+    definitions.forEach((definition) => {
+      subqueries.set(definition.id, { label: definition.label, sql: definition.sql });
+      if (definition.type === 'filter') rawEdges.push({ from: definition.id, to: target, kind: 'filter', condition: `${definition.operator.toUpperCase()} (subquery)` });
+      collect(definition.sql, definition.id);
+    });
+    const scopeRefs = references(masked, subqueries);
+    scopeRefs.forEach((ref) => {
+    if (ref.condition) {
+      const conditions = joinConditionsByTarget.get(target) || [];
+      conditions.push({ condition: ref.condition, joinColumns: ref.joinColumns?.length ? ref.joinColumns : joinColumns(ref.condition) });
+      joinConditionsByTarget.set(target, conditions);
+    }
+    if (ref.name.toLowerCase() === target.toLowerCase()) return;
+    const aliases = aliasesByNode.get(ref.name) || new Set<string>();
+    aliases.add(cleanName(ref.alias || ref.name.split('.').pop() || ref.name).toLowerCase());
+    aliasesByNode.set(ref.name, aliases);
+    if (!cteNames.has(ref.name.toLowerCase()) && !subqueries.has(ref.name)) {
+      external.set(ref.name, ref.kind === 'cte' ? 'source' : ref.kind);
+      const fields = referencedColumns(masked, ref, scopeRefs);
+      externalFields.set(ref.name, [...new Map([...(externalFields.get(ref.name) || []), ...fields].map((field) => [field.name, field])).values()]);
+    }
+    rawEdges.push({ from: ref.name, to: target, kind: ref.join, condition: ref.condition, joinColumns: ref.joinColumns?.length ? ref.joinColumns : joinColumns(ref.condition), sourceAlias: ref.alias || ref.name.split('.').pop() });
+    });
+  };
+  ctes.forEach((cte) => collect(cte.body, cte.name)); collect(finalSql, 'FINAL OUTPUT');
+  const parentsByTarget = new Map<string, string[]>();
+  rawEdges.forEach((edge) => {
+    const parents = parentsByTarget.get(edge.to);
+    if (parents) parents.push(edge.from);
+    else parentsByTarget.set(edge.to, [edge.from]);
+  });
+  const cache = new Map<string, number>();
+  const depthOf = (id: string, visiting = new Set<string>()): number => {
+    if (external.has(id)) return 0;
+    if (cache.has(id)) return cache.get(id)!;
+    if (visiting.has(id)) return 1;
+    visiting.add(id);
+    const parents = parentsByTarget.get(id) || [];
+    const depth = parents.length ? 1 + Math.max(...parents.map((parent) => depthOf(parent, new Set(visiting)))) : 1;
+    cache.set(id, depth); return depth;
+  };
+  const all = [
+    ...[...external].map(([id, kind]) => { const fields = externalFields.get(id) || []; return { id, label: id, kind, sql: '', columns: fields.length, fields, joinFields: [] as string[] }; }),
+    ...[...subqueries].map(([id, subquery]) => { const fields = selectFields(subquery.sql); return { id, label: subquery.label, kind: 'subquery' as NodeKind, sql: subquery.sql, columns: fields.length, fields, joinFields: [] as string[] }; }),
+    ...ctes.map((cte) => { const fields = selectFields(cte.body); return { id: cte.name, label: cte.name, kind: 'cte' as NodeKind, sql: cte.body, columns: fields.length, fields, joinFields: [] as string[] }; }),
+    (() => { const fields = selectFields(finalSql); return { id: 'FINAL OUTPUT', label: 'FINAL OUTPUT', kind: 'output' as NodeKind, sql: finalSql, columns: fields.length, fields, joinFields: [] as string[] }; })(),
+  ];
+  const layers = new Map<number, typeof all>();
+  all.forEach((node) => {
+    const depth = node.kind === 'source' || node.kind === 'model' ? 0 : depthOf(node.id);
+    const layer = layers.get(depth);
+    if (layer) layer.push(node);
+    else layers.set(depth, [node]);
+  });
+  const uniqueEdges = new Map<string, Omit<FlowEdge, 'id'>>();
+  rawEdges.forEach((edge) => {
+    const key = `${edge.from}\u0000${edge.to}`;
+    const existing = uniqueEdges.get(key);
+    if (!existing) {
+      uniqueEdges.set(key, edge);
+      return;
+    }
+    const conditions = [...new Set([existing.condition, edge.condition].filter(Boolean))] as string[];
+    const mergedColumns = [...new Set([...(existing.joinColumns || []), ...(edge.joinColumns || [])])];
+    uniqueEdges.set(key, {
+      ...existing,
+      kind: existing.kind === 'from' && edge.kind !== 'from' ? edge.kind : existing.kind,
+      condition: conditions.length ? conditions.join(' AND ') : undefined,
+      joinColumns: mergedColumns.length ? mergedColumns : undefined,
+      sourceAlias: edge.condition ? edge.sourceAlias : existing.sourceAlias,
+    });
+  });
+  const edges: FlowEdge[] = [...uniqueEdges.values()].map((edge, index) => ({ ...edge, id: `edge-${index}` }));
+  const joinFieldsByNode = new Map<string, Set<string>>();
+  const joinDescriptors = [...joinConditionsByTarget].flatMap(([target, conditions]) => conditions.map((condition) => ({ target, ...condition })));
+  joinDescriptors.forEach((joinDescriptor) => {
+    edges.filter((candidate) => candidate.to === joinDescriptor.target).forEach((candidate) => {
+      const aliases = aliasesByNode.get(candidate.from) || new Set([candidate.sourceAlias?.toLowerCase() || candidate.from.toLowerCase()]);
+      const labels = /^using\s*\(/i.test(joinDescriptor.condition)
+        ? (joinDescriptor.joinColumns || []).map((column) => `key ${column}`)
+        : [...aliases].flatMap((alias) => joinFieldLabels(joinDescriptor.condition, alias));
+      if (!labels.length) return;
+      const fields = joinFieldsByNode.get(candidate.from) || new Set<string>();
+      labels.forEach((label) => fields.add(label));
+      joinFieldsByNode.set(candidate.from, fields);
+    });
+  });
+  const nodes: FlowNode[] = [];
+  [...layers.entries()].sort(([a], [b]) => a - b).forEach(([depth, layer]) => layer.forEach((node, index) => nodes.push({ ...node, joinFields: [...(joinFieldsByNode.get(node.id) || [])], row: depth, x: 80 + depth * 292, y: 86 + index * 142 + (depth % 2) * 30 })));
+  return { nodes, edges, cteCount: ctes.length, joinCount: edges.filter((edge) => !['from', 'filter'].includes(edge.kind)).length };
+}
+
+const kindLabel: Record<NodeKind, string> = { source: 'SOURCE', model: 'DBT MODEL', cte: 'CTE', subquery: 'SUBQUERY', output: 'OUTPUT' };
+
+function escapeXml(value: string) {
+  return value.replace(/[&<>"']/g, (character) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;' })[character] || character);
+}
+
+function createLineageSvg(nodes: FlowNode[], edges: FlowEdge[], width: number, height: number) {
+  const nodeMap = new Map(nodes.map((node) => [node.id, node]));
+  const nodeColor: Record<NodeKind, string> = { source: '#ba7c39', model: '#4c7195', cte: '#4c7b63', subquery: '#9a70ad', output: '#254c38' };
+  const edgeColor: Record<JoinKind, string> = { from: '#9fb0a6', filter: '#9a70ad', left: '#6d8d79', inner: '#768b9c', cross: '#b17a45', right: '#6d8d79', full: '#6d8d79' };
+  const edgeSvg = edges.map((edge) => {
+    const from = nodeMap.get(edge.from), to = nodeMap.get(edge.to);
+    if (!from || !to) return '';
+    const x1 = from.x + 226, y1 = from.y + 54, x2 = to.x, y2 = to.y + 54;
+    const bend = Math.max(60, (x2 - x1) * .5);
+    const dash = edge.kind === 'left' || edge.kind === 'right' || edge.kind === 'full' ? ' stroke-dasharray="5 4"' : edge.kind === 'cross' || edge.kind === 'filter' ? ' stroke-dasharray="2 4"' : '';
+    return `<path d="M ${x1} ${y1} C ${x1 + bend} ${y1}, ${x2 - bend} ${y2}, ${x2} ${y2}" fill="none" stroke="${edgeColor[edge.kind]}" stroke-width="2"${dash} marker-end="url(#arrow)"/>`;
+  }).join('');
+  const nodeSvg = nodes.map((node) => {
+    const label = node.label.length > 29 ? `${node.label.slice(0, 28)}…` : node.label;
+    const meta = node.columns ? `${node.columns} columns` : node.kind === 'source' ? 'Source relation' : 'Referenced relation';
+    const joins = node.joinFields.length ? `⋈ ${node.joinFields.slice(0, 2).join(' · ')}${node.joinFields.length > 2 ? ` +${node.joinFields.length - 2}` : ''}` : '';
+    return `<g transform="translate(${node.x} ${node.y})"><rect width="226" height="110" rx="8" fill="#ffffff" stroke="#d7ddd8"/><rect x="13" y="12" width="17" height="17" rx="4" fill="${nodeColor[node.kind]}"/><text x="37" y="24" fill="#87918b" font-family="Arial,sans-serif" font-size="8" font-weight="700" letter-spacing="1">${escapeXml(kindLabel[node.kind])}</text><text x="13" y="51" fill="#18221d" font-family="ui-monospace,monospace" font-size="13" font-weight="700">${escapeXml(label)}</text><text x="13" y="72" fill="#929a95" font-family="Arial,sans-serif" font-size="9">${escapeXml(meta)}</text>${joins ? `<rect x="13" y="82" width="196" height="18" rx="4" fill="#f2f7f3"/><text x="18" y="94" fill="#587263" font-family="ui-monospace,monospace" font-size="7" font-weight="700">${escapeXml(joins)}</text>` : ''}</g>`;
+  }).join('');
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}"><defs><pattern id="grid" width="18" height="18" patternUnits="userSpaceOnUse"><circle cx="1" cy="1" r="0.8" fill="#cfd5d0"/></pattern><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M 0 0 L 10 5 L 0 10 z" fill="#899b90"/></marker></defs><rect width="100%" height="100%" fill="#f7f8f5"/><rect width="100%" height="100%" fill="url(#grid)"/>${edgeSvg}${nodeSvg}<text x="18" y="${height - 18}" fill="#7d8781" font-family="Arial,sans-serif" font-size="10">Exported from QLineage</text></svg>`;
+  return svg;
+}
+
+function downloadBlob(blob: Blob, extension: 'svg' | 'png' | 'jpg') {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = `qlineage-${new Date().toISOString().slice(0, 10)}.${extension}`;
+  link.click();
+  URL.revokeObjectURL(url);
+}
+
+async function exportLineage(nodes: FlowNode[], edges: FlowEdge[], width: number, height: number, format: 'svg' | 'png' | 'jpg') {
+  const svgBlob = new Blob([createLineageSvg(nodes, edges, width, height)], { type: 'image/svg+xml;charset=utf-8' });
+  if (format === 'svg') { downloadBlob(svgBlob, format); return; }
+
+  const svgUrl = URL.createObjectURL(svgBlob);
+  const image = new Image();
+  await new Promise<void>((resolve, reject) => {
+    image.onload = () => resolve();
+    image.onerror = () => reject(new Error('Could not render lineage export.'));
+    image.src = svgUrl;
+  });
+  const scale = Math.min(2, 8192 / width, 8192 / height);
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.round(width * scale);
+  canvas.height = Math.round(height * scale);
+  const context = canvas.getContext('2d');
+  if (!context) { URL.revokeObjectURL(svgUrl); return; }
+  context.fillStyle = '#f7f8f5';
+  context.fillRect(0, 0, canvas.width, canvas.height);
+  context.drawImage(image, 0, 0, canvas.width, canvas.height);
+  URL.revokeObjectURL(svgUrl);
+  const type = format === 'png' ? 'image/png' : 'image/jpeg';
+  const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, type, .92));
+  if (blob) downloadBlob(blob, format);
+}
+
+const Canvas = memo(function Canvas({ result, selected, onSelect, query }: { result: ParseResult; selected: string; onSelect: (id: string) => void; query: string }) {
+  const [viewport, setViewport] = useState({ zoom: 0.78, offset: { x: 18, y: 6 } });
+  const [showLegend, setShowLegend] = useState(false);
+  const [showExportMenu, setShowExportMenu] = useState(false);
+  const [hoveredEdge, setHoveredEdge] = useState<string | null>(null);
+  const [nodePositions, setNodePositions] = useState<Record<string, { x: number; y: number }>>({});
+  const drag = useRef<{ x: number; y: number; ox: number; oy: number } | null>(null);
+  const nodeDrag = useRef<{ id: string; x: number; y: number; pointerX: number; pointerY: number } | null>(null);
+  const viewportRef = useRef(viewport);
+  const viewportFrame = useRef<number | null>(null);
+  const nodeFrame = useRef<number | null>(null);
+  const pendingNodeMove = useRef<{ id: string; x: number; y: number } | null>(null);
+  const positionedNodes = useMemo(() => result.nodes.map((node) => ({ ...node, ...(nodePositions[node.id] || {}) })), [result.nodes, nodePositions]);
+  const map = useMemo(() => new Map(positionedNodes.map((node) => [node.id, node])), [positionedNodes]);
+  const { maxX, maxY } = useMemo(() => positionedNodes.reduce((bounds, node) => ({ maxX: Math.max(bounds.maxX, node.x + 260), maxY: Math.max(bounds.maxY, node.y + 140) }), { maxX: 1100, maxY: 680 }), [positionedNodes]);
+  const incomingByNode = useMemo(() => {
+    const incoming = new Map<string, FlowEdge[]>();
+    result.edges.forEach((edge) => {
+      const list = incoming.get(edge.to);
+      if (list) list.push(edge);
+      else incoming.set(edge.to, [edge]);
+    });
+    return incoming;
+  }, [result.edges]);
+  const normalizedQuery = query.trim().toLowerCase();
+  const matches = (id: string) => !normalizedQuery || id.toLowerCase().includes(normalizedQuery);
+  const scheduleViewport = (next: typeof viewport) => {
+    viewportRef.current = next;
+    if (viewportFrame.current !== null) return;
+    viewportFrame.current = requestAnimationFrame(() => {
+      viewportFrame.current = null;
+      setViewport(viewportRef.current);
+    });
+  };
+  useEffect(() => () => {
+    if (viewportFrame.current !== null) cancelAnimationFrame(viewportFrame.current);
+    if (nodeFrame.current !== null) cancelAnimationFrame(nodeFrame.current);
+  }, []);
+  const startDrag = (event: ReactMouseEvent<HTMLDivElement>) => { if (!(event.target as HTMLElement).closest('.flow-node,button')) drag.current = { x: event.clientX, y: event.clientY, ox: viewportRef.current.offset.x, oy: viewportRef.current.offset.y }; };
+  const startNodeDrag = (event: ReactMouseEvent<HTMLButtonElement>, node: FlowNode) => { event.preventDefault(); event.stopPropagation(); nodeDrag.current = { id: node.id, x: node.x, y: node.y, pointerX: event.clientX, pointerY: event.clientY }; };
+  const moveDrag = (event: ReactMouseEvent<HTMLDivElement>) => {
+    if (nodeDrag.current) {
+      const active = nodeDrag.current, zoom = viewportRef.current.zoom;
+      pendingNodeMove.current = { id: active.id, x: Math.max(12, active.x + (event.clientX - active.pointerX) / zoom), y: Math.max(12, active.y + (event.clientY - active.pointerY) / zoom) };
+      if (nodeFrame.current === null) nodeFrame.current = requestAnimationFrame(() => {
+        nodeFrame.current = null;
+        const next = pendingNodeMove.current;
+        if (next) setNodePositions((positions) => ({ ...positions, [next.id]: { x: next.x, y: next.y } }));
+      });
+      return;
+    }
+    if (drag.current) scheduleViewport({ ...viewportRef.current, offset: { x: drag.current.ox + event.clientX - drag.current.x, y: drag.current.oy + event.clientY - drag.current.y } });
+  };
+  const zoomWithWheel = (event: ReactWheelEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    const rect = event.currentTarget.getBoundingClientRect();
+    const pointerX = event.clientX - rect.left, pointerY = event.clientY - rect.top;
+    const current = viewportRef.current;
+    const nextZoom = Math.max(.4, Math.min(1.6, current.zoom * Math.exp(-event.deltaY * .0015)));
+    const graphX = (pointerX - current.offset.x) / current.zoom, graphY = (pointerY - current.offset.y) / current.zoom;
+    scheduleViewport({ zoom: nextZoom, offset: { x: pointerX - graphX * nextZoom, y: pointerY - graphY * nextZoom } });
+  };
+  return <section className="canvas-shell">
+    <div className="canvas-toolbar"><div className="export-actions"><button className="export-button" onClick={() => setShowExportMenu((open) => !open)} aria-expanded={showExportMenu}>Export <b aria-hidden="true">⌄</b></button>{showExportMenu && <div className="export-menu" role="menu"><button role="menuitem" onClick={() => { setShowExportMenu(false); void exportLineage(positionedNodes, result.edges, maxX, maxY, 'svg'); }}>SVG</button><button role="menuitem" onClick={() => { setShowExportMenu(false); void exportLineage(positionedNodes, result.edges, maxX, maxY, 'png'); }}>PNG</button><button role="menuitem" onClick={() => { setShowExportMenu(false); void exportLineage(positionedNodes, result.edges, maxX, maxY, 'jpg'); }}>JPG</button></div>}</div></div>
+    <div className="canvas" onWheel={zoomWithWheel} onMouseDown={startDrag} onMouseMove={moveDrag} onMouseUp={() => { drag.current = null; nodeDrag.current = null; }} onMouseLeave={() => { drag.current = null; nodeDrag.current = null; }}>
+      <div className="canvas-grid" />
+      {showLegend && <aside className="legend-popover">
+        <div className="legend-popover-head"><strong>Graph legend</strong><button onClick={() => setShowLegend(false)} aria-label="Close legend">×</button></div>
+        <div className="legend-section"><span className="legend-label">NODES</span><div><span><i className="dot source" />Source</span><span><i className="dot model" />dbt model</span><span><i className="dot cte" />CTE</span><span><i className="dot subquery" />Subquery</span></div></div>
+        <div className="legend-section"><span className="legend-label">RELATIONSHIPS</span><div><span><i className="line-sample line-from" />FROM</span><span><i className="line-sample line-filter" />FILTER SUBQUERY</span><span><i className="line-sample line-left" />LEFT JOIN</span><span><i className="line-sample line-inner" />INNER JOIN</span><span><i className="line-sample line-cross" />CROSS JOIN</span></div></div>
+      </aside>}
+      <div className="graph" style={{ width: maxX, height: maxY, transform: `translate(${viewport.offset.x}px, ${viewport.offset.y}px) scale(${viewport.zoom})` }}>
+        <svg className="edges" width={maxX} height={maxY} aria-hidden="true"><defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" /></marker></defs>
+          {result.edges.map((edge) => { const from = map.get(edge.from), to = map.get(edge.to); if (!from || !to) return null; const x1 = from.x + 226, y1 = from.y + 54, x2 = to.x, y2 = to.y + 54, bend = Math.max(60, (x2 - x1) * .5), isActive = selected === edge.from || selected === edge.to || hoveredEdge === edge.id; return <path key={edge.id} onMouseEnter={() => setHoveredEdge(edge.id)} onMouseLeave={() => setHoveredEdge((current) => current === edge.id ? null : current)} className={`edge edge-${edge.kind} ${isActive ? 'is-active' : ''} ${matches(edge.from) && matches(edge.to) ? '' : 'edge-muted'}`} d={`M ${x1} ${y1} C ${x1 + bend} ${y1}, ${x2 - bend} ${y2}, ${x2} ${y2}`} markerEnd="url(#arrow)" />; })}
+        </svg>
+        {positionedNodes.map((node) => { const incoming = incomingByNode.get(node.id) || [], joinCount = incoming.reduce((count, edge) => count + Number(!['from', 'filter'].includes(edge.kind)), 0), columnHint = node.columns ? `${node.columns} columns` : node.kind === 'source' ? 'Source relation' : node.kind === 'subquery' ? 'Nested SELECT' : 'Referenced model'; return <button key={node.id} className={`flow-node kind-${node.kind} ${selected === node.id ? 'is-selected' : ''} ${matches(node.id) ? '' : 'is-muted'}`} style={{ left: node.x, top: node.y }} onMouseDown={(event) => startNodeDrag(event, node)} onClick={() => onSelect(node.id)}><span className="node-top"><i className={`node-icon ${node.kind}`}>{node.kind === 'output' ? '✓' : node.kind === 'cte' ? 'C' : node.kind === 'subquery' ? 'S' : '▦'}</i><span>{kindLabel[node.kind]}</span></span><strong title={node.label}>{node.label}</strong><span className="node-meta">{columnHint}{joinCount > 0 && <em>{joinCount} joins</em>}</span>{node.joinFields.length > 0 && <span className="node-join-fields" title={node.joinFields.join(' · ')}>⋈ {node.joinFields.slice(0, 2).join(' · ')}{node.joinFields.length > 2 ? ` +${node.joinFields.length - 2}` : ''}</span>}<i className="port port-in" /><i className="port port-out" /></button>; })}
+      </div>
+      <div className="zoom-controls"><button onClick={() => scheduleViewport({ ...viewportRef.current, zoom: Math.min(1.3, viewportRef.current.zoom + .1) })} aria-label="Zoom in">+</button><span>{Math.round(viewport.zoom * 100)}%</span><button onClick={() => scheduleViewport({ ...viewportRef.current, zoom: Math.max(.45, viewportRef.current.zoom - .1) })} aria-label="Zoom out">−</button><button onClick={() => scheduleViewport({ zoom: .78, offset: { x: 18, y: 6 } })} aria-label="Reset view">⌖</button></div>
+      <button className={`legend-corner-button ${showLegend ? 'active' : ''}`} onClick={() => setShowLegend((open) => !open)} aria-expanded={showLegend} aria-label="Toggle graph legend">Legend <span>{showLegend ? '×' : '?'}</span></button>
+    </div>
+  </section>;
+});
+
+const UpstreamDependencies = memo(function UpstreamDependencies({ edges, nodes, onSelect }: { edges: FlowEdge[]; nodes: FlowNode[]; onSelect: (id: string) => void }) {
+  const nodeById = useMemo(() => new Map(nodes.map((node) => [node.id, node])), [nodes]);
+  return <section className="inspect-section upstream-section">
+    <div className="section-title"><h3>UPSTREAM COLUMNS</h3><span>{edges.length}</span></div>
+    <div className="dependency-list">
+      {edges.length ? edges.map((edge) => {
+        const node = nodeById.get(edge.from);
+        if (!node) return null;
+        return <div className="dependency-card" key={edge.id}>
+          <button onClick={() => onSelect(edge.from)}><i className={`mini-icon ${node.kind}`}>↳</i><span><strong>{node.label}</strong><small>{edge.kind === 'from' ? 'Direct source' : edge.kind === 'filter' ? 'Filter subquery' : `${edge.kind.toUpperCase()} JOIN`}</small>{edge.joinColumns?.length ? <em className="dependency-join-fields">⋈ {edge.joinColumns.join(' · ')}</em> : null}</span><b>›</b></button>
+          {node.fields.length ? <div className="field-list">{node.fields.slice(0, 8).map((field) => <div key={`${node.id}-${field.name}`}><code>{field.name}</code><span className={field.inferred ? '' : 'unknown'}>{field.type}</span></div>)}{node.fields.length > 8 && <small>+{node.fields.length - 8} more columns</small>}</div> : <p className="field-empty">Schema information is not available in this SQL.</p>}
+        </div>;
+      }) : <p className="empty-state">This is an origin node.</p>}
+    </div>
+    <p className="type-note">Types are inferred from SQL expressions; <b>UNKNOWN</b> requires a schema or dbt manifest.</p>
+  </section>;
+});
+
+const SelectedOutputColumns = memo(function SelectedOutputColumns({ node }: { node: FlowNode }) {
+  if (!node.fields.length) return null;
+  const isRoot = node.kind === 'source' || node.kind === 'model';
+  const isOutput = node.kind === 'output';
+  return <section className="inspect-section selected-fields-section">
+    <div className="section-title"><h3>{isRoot ? 'REFERENCED COLUMNS' : isOutput ? 'FINAL OUTPUT COLUMNS' : `${node.kind === 'cte' ? 'CTE' : 'SUBQUERY'} OUTPUT COLUMNS`}</h3><span>{node.fields.length}</span></div>
+    <div className="field-list selected-field-list">{node.fields.map((field) => <div key={field.name}><code>{field.name}</code><span className={field.inferred ? '' : 'unknown'}>{field.type}</span></div>)}</div>
+    <p className="type-note">{isRoot ? 'Columns referenced from this relation in the SQL.' : isOutput ? 'Columns returned by the final SELECT statement.' : `Columns produced by this ${node.kind === 'cte' ? 'CTE' : 'subquery'} SELECT statement.`}</p>
+  </section>;
+});
+
+function ProductGuide({ open, onClose }: { open: boolean; onClose: () => void }) {
+  return <>
+    {open && <button className="guide-backdrop" onClick={onClose} aria-label="Close QLineage guide" />}
+    <aside className={`product-guide ${open ? 'is-open' : ''}`} aria-hidden={!open} aria-labelledby="guide-title">
+      <div className="guide-header">
+        <div><span className="eyebrow">QLINEAGE GUIDE</span><h2 id="guide-title">Understand complex SQL with visual lineage</h2></div>
+        <button className="sidebar-icon-button" onClick={onClose} aria-label="Close QLineage guide"><span aria-hidden="true">×</span></button>
+      </div>
+      <nav className="guide-nav" aria-label="QLineage guide sections">
+        <a href="#overview">Product introduction</a>
+        <a href="#features">Lineage capabilities</a>
+        <a href="#workflow">Visualization workflow</a>
+        <a href="#use-cases">Practical use cases</a>
+        <a href="#faq">Common questions</a>
+        <a href="#resources">SQL learning resources</a>
+      </nav>
+      <div className="guide-content">
+        <section id="overview">
+          <h3>SQL lineage workspace</h3>
+          <p>QLineage is a SQL lineage workspace for analysts, analytics engineers, and data teams that need to understand a query before changing it. Paste a query or import a SQL file, then turn nested logic into an interactive dependency graph. The graph makes sources, common table expressions, subqueries, joins, filters, and final outputs easier to trace than they are in a long editor window. Use it during code review, incident investigation, migration planning, documentation, or onboarding when the path from raw tables to a published result is not obvious.</p>
+          <a className="guide-next-link" href="#features">Continue to supported lineage features →</a>
+        </section>
+        <section id="features">
+          <h3>Explore dependencies and columns</h3>
+          <p>Each node represents a meaningful stage in the query. Select a node to inspect its type, referenced columns, upstream inputs, downstream consumers, join conditions, and SQL preview. Relationship labels show how datasets connect, while search helps you find a table or transformation in a crowded graph. QLineage recognizes CTEs, recursive CTEs, nested subqueries, dbt-style model references, source references, and common join patterns used in Snowflake, BigQuery, Redshift, Databricks, and PostgreSQL workflows. Type hints are inferred from expressions and clearly marked when a schema or dbt manifest would be required for certainty.</p>
+          <a className="guide-next-link" href="#workflow">See the step-by-step visualization process →</a>
+        </section>
+        <section id="workflow">
+          <h3>From SQL text to a readable graph</h3>
+          <p>Start in the query input panel and add the SQL you want to inspect. Choose Visualize, or press Command–Enter on macOS and Control–Enter on Windows or Linux. QLineage validates the statement, maps the dependency chain, and opens the inspector when parsing succeeds. You can pan and zoom across the canvas, drag nodes into a clearer arrangement, hide sidebars for more room, switch between light and dark themes, and export the result for a design review or technical discussion. All analysis runs in the workspace, so you can explore structure without connecting a production database.</p>
+          <a className="guide-next-link" href="#resources">Browse recommended SQL references →</a>
+        </section>
+        <section id="use-cases">
+          <h3>Use lineage during everyday data work</h3>
+          <p>Lineage is useful whenever a small SQL change might affect a larger reporting chain. Before renaming a field, review its downstream consumers and the joins that carry it into the final output. During an incident, begin with the incorrect metric and work upstream to identify the source or transformation most likely to explain the result. Migration teams can compare the visible dependency chain with their warehouse inventory before moving models between platforms. Reviewers can also use an exported graph beside a pull request, giving everyone a shared picture of the proposed logic instead of asking each person to reconstruct the query mentally.</p>
+        </section>
+        <section id="sql-support">
+          <h3>Understand supported SQL patterns</h3>
+          <p>QLineage focuses on structural analysis rather than executing statements. It recognizes common SELECT queries, table references, aliases, nested subqueries, common table expressions, recursive CTEs, joins, filters, projections, and dbt-style model or source references. The visualizer is designed to be helpful across popular analytics dialects, although exact vendor syntax can vary. A parsed graph describes relationships found in the submitted text; it does not contact Snowflake, BigQuery, Redshift, Databricks, PostgreSQL, or another warehouse to retrieve metadata. When column types depend on a database schema, the inspector reports that uncertainty rather than presenting a guessed type as authoritative.</p>
+        </section>
+        <section id="privacy">
+          <h3>Review queries without a database connection</h3>
+          <p>The workspace analyzes pasted and imported SQL directly in the browser. It does not require database credentials, open a connection to a production warehouse, or execute the query against live data. Importing a file reads its text so the visualizer can build the graph; the original file remains under the control of the browser session. This makes QLineage suitable for exploring query structure when direct warehouse access is unnecessary or inappropriate. Teams should still follow their own security policies: remove secrets, personal data, and sensitive literal values before sharing screenshots or exported diagrams with people who should not see the original logic.</p>
+        </section>
+        <section id="limitations">
+          <h3>Know when to verify the result</h3>
+          <p>A lineage graph is an aid for understanding code, not a replacement for a warehouse compiler, query plan, schema catalog, or production test. Dynamically generated SQL, stored procedures, macros with runtime branches, temporary objects, unusual vendor extensions, and references resolved outside the submitted text may not be fully represented. Inferred columns can also be incomplete when a query uses a wildcard or depends on metadata that is not present. Use the graph to locate important relationships, then confirm high-risk changes with the database engine, dbt manifest, catalog, automated tests, and code owners responsible for the affected models.</p>
+        </section>
+        <section id="faq">
+          <h3>Common questions about QLineage</h3>
+          <p>You do not need an account or database connection to inspect a query in the workspace. Start with a complete SELECT statement for the clearest graph, although individual CTE chains and partial analytical queries can still be useful. If the result is empty, check the validation message and confirm that the input contains a recognizable source and projection. If a node appears incomplete, inspect its SQL preview and remember that schema-dependent fields may require external metadata. Use the search box to locate a relation in a large graph, the inspector to review its inputs, and the export menu when you need a durable visual for documentation or discussion.</p>
+        </section>
+        <section id="resources">
+          <h3>Learn the SQL patterns behind the graph</h3>
+          <p>For deeper context, read the official <a href="https://docs.getdbt.com/docs/build/sql-models" target="_blank" rel="noreferrer">dbt guide to SQL models</a> or the <a href="https://www.postgresql.org/docs/current/queries-with.html" target="_blank" rel="noreferrer">PostgreSQL guide to WITH queries</a>. These references explain two of the core patterns represented in a lineage graph. QLineage complements those resources by showing how the pieces of a specific query connect, helping reviewers identify unexpected dependencies, risky joins, and transformation stages that deserve closer testing.</p>
+          <a className="guide-next-link" href="#workspace" onClick={onClose}>Return to the interactive SQL workspace →</a>
+        </section>
+      </div>
+    </aside>
+  </>;
+}
+
+export default function Home() {
+  const [sql, setSql] = useState(''), [parsedSql, setParsedSql] = useState(''), [selected, setSelected] = useState(''), [query, setQuery] = useState(''), [notice, setNotice] = useState(''), [validationErrors, setValidationErrors] = useState<string[]>([]);
+  const [showEditor, setShowEditor] = useState(true);
+  const [showInspector, setShowInspector] = useState(false);
+  const [showGuide, setShowGuide] = useState(false);
+  const [darkMode, setDarkMode] = useState(false);
+  const [leftWidth, setLeftWidth] = useState(388);
+  const [rightWidth, setRightWidth] = useState(306);
+  const [resizing, setResizing] = useState<'left' | 'right' | null>(null);
+  const editorExtensions = useMemo(
+    () => darkMode
+      ? [...sqlEditorExtensions, sqlEditorDarkTheme, syntaxHighlighting(sqlEditorDarkHighlight)]
+      : sqlEditorExtensions,
+    [darkMode],
+  );
+  const result = useMemo(() => parseSql(parsedSql), [parsedSql]);
+  const selectedNode = useMemo(() => result.nodes.find((node) => node.id === selected) || result.nodes[0], [result.nodes, selected]);
+  const { incoming, outgoing } = useMemo(() => ({ incoming: result.edges.filter((edge) => edge.to === selectedNode?.id), outgoing: result.edges.filter((edge) => edge.from === selectedNode?.id) }), [result.edges, selectedNode?.id]);
+  useEffect(() => {
+    const frame = window.requestAnimationFrame(() => {
+      const savedTheme = window.localStorage.getItem('qlineage-theme');
+      setDarkMode(savedTheme ? savedTheme === 'dark' : window.matchMedia('(prefers-color-scheme: dark)').matches);
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, []);
+  const toggleDarkMode = () => setDarkMode((current) => {
+    window.localStorage.setItem('qlineage-theme', current ? 'light' : 'dark');
+    return !current;
+  });
+  const openGuide = () => setShowGuide(true);
+  const shareWorkspace = async () => {
+    const shareData = { title: 'QLineage SQL Lineage Visualizer', text: 'Map SQL, CTE, dbt, join, and column dependencies with QLineage.', url: window.location.href };
+    try {
+      if (navigator.share) await navigator.share(shareData);
+      else {
+        await navigator.clipboard.writeText(window.location.href);
+        setNotice('Share link copied');
+        setTimeout(() => setNotice(''), 2400);
+      }
+    } catch (error) {
+      if (error instanceof DOMException && error.name === 'AbortError') return;
+      setNotice('Unable to share this page');
+      setTimeout(() => setNotice(''), 2400);
+    }
+  };
+  const visualize = useCallback(() => { const errors = validateSql(sql); setValidationErrors(errors); if (errors.length) { setNotice('Fix the SQL errors before visualizing'); return; } setParsedSql(sql); setSelected('FINAL OUTPUT'); setShowInspector(true); setNotice('Lineage rebuilt'); }, [sql]);
+  useEffect(() => {
+  const handleShortcut = (event: KeyboardEvent) => {
+    if (event.isComposing || (!event.metaKey && !event.ctrlKey) || event.key !== 'Enter') return;
+    event.preventDefault();
+    event.stopPropagation();
+    visualize();
+  };
+    window.addEventListener('keydown', handleShortcut, true);
+    return () => window.removeEventListener('keydown', handleShortcut, true);
+  }, [visualize]);
+  const upload = async (event: ChangeEvent<HTMLInputElement>) => { const file = event.target.files?.[0]; if (!file) return; const text = await file.text(); setSql(text); const errors = validateSql(text); setValidationErrors(errors); if (!errors.length) { setParsedSql(text); setSelected('FINAL OUTPUT'); setShowInspector(true); } setNotice(errors.length ? `${file.name}: SQL needs attention` : `${file.name} loaded`); setTimeout(() => setNotice(''), 2400); };
+  const resizeSidebar = (event: ReactMouseEvent<HTMLDivElement>) => { if (!resizing) return; if (resizing === 'left') setLeftWidth(Math.max(260, Math.min(620, event.clientX))); else setRightWidth(Math.max(260, Math.min(520, window.innerWidth - event.clientX))); };
+  return <main id="workspace" className={`app-shell ${darkMode ? 'theme-dark' : ''}`}>
+    <header className="topbar"><a className="brand" href="#workspace" aria-label="Return to the QLineage workspace"><span className="brand-mark"><i /><i /><i /></span><strong>QLineage</strong></a><nav className="main-nav" aria-label="Product information"><a href="#overview" onClick={openGuide}>Overview</a><a href="#features" onClick={openGuide}>Features</a><a href="#workflow" onClick={openGuide}>How it works</a></nav><div className="header-actions"><label className="search"><span>⌕</span><input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Find a node…" aria-label="Find a lineage node" /></label><button className="theme-toggle" onClick={shareWorkspace} aria-label="Share QLineage" title="Share QLineage"><span aria-hidden="true">↗</span></button><button className="theme-toggle" onClick={toggleDarkMode} aria-label={darkMode ? 'Use light mode' : 'Use dark mode'} title={darkMode ? 'Light mode' : 'Dark mode'} aria-pressed={darkMode}><span aria-hidden="true">{darkMode ? '☀' : '☾'}</span></button></div></header>
+    <div className={`workspace ${showEditor ? '' : 'editor-hidden'} ${showInspector ? '' : 'inspector-hidden'} ${resizing ? 'is-resizing' : ''}`} style={{ gridTemplateColumns: `${showEditor ? leftWidth : 0}px minmax(500px, 1fr) ${showInspector ? rightWidth : 0}px` }} onMouseMove={resizeSidebar} onMouseUp={() => setResizing(null)} onMouseLeave={() => setResizing(null)}>
+      <aside className="editor-panel"><div className="panel-head"><div><span className="eyebrow">QUERY INPUT</span><h1>SQL Lineage Workspace</h1></div><button className="sidebar-icon-button" onClick={() => setShowEditor(false)} aria-label="Hide SQL editor" title="Hide SQL editor"><span aria-hidden="true">⇤</span></button></div><div className="code-wrap"><CodeMirror value={sql} width="100%" height="100%" extensions={editorExtensions} basicSetup={{ lineNumbers: true, highlightActiveLine: true, bracketMatching: true, closeBrackets: true, autocompletion: true, foldGutter: true }} onChange={(value) => { setSql(value); if (validationErrors.length) setValidationErrors([]); }} aria-label="SQL editor" /></div>{validationErrors.length > 0 && <div className="validation-errors" role="alert"><strong>Invalid SQL</strong>{validationErrors.map((error) => <p key={error}>• {error}</p>)}</div>}<div className="editor-footer"><label className="upload-button">Import Query<input type="file" accept=".sql" onChange={upload} /></label><button className={`run-button ${validationErrors.length ? 'has-errors' : ''}`} onClick={visualize} title="Visualize (Cmd/Ctrl + Enter)" aria-keyshortcuts="Meta+Enter Control+Enter">Visualize</button></div></aside>
+      {showEditor && <div className="sidebar-resizer left" style={{ left: leftWidth - 3 }} onMouseDown={() => setResizing('left')} role="separator" aria-label="Resize SQL editor" />}
+      {!showEditor && <button className="open-editor sidebar-edge-icon" onClick={() => setShowEditor(true)} aria-label="Show SQL editor" title="Show SQL editor"><span aria-hidden="true">⇥</span></button>}
+      <Canvas result={result} selected={selectedNode?.id || ''} onSelect={setSelected} query={query} />
+      {showInspector && <div className="sidebar-resizer right" style={{ right: rightWidth - 3 }} onMouseDown={() => setResizing('right')} role="separator" aria-label="Resize inspector" />}
+      {!showInspector && <button className="open-inspector sidebar-edge-icon" onClick={() => setShowInspector(true)} aria-label="Show inspector" title="Show inspector"><span aria-hidden="true">⇤</span></button>}
+      {showInspector && <aside className="inspector-panel"><div className="inspector-head"><div><span className={`type-chip ${selectedNode?.kind}`}>{selectedNode ? kindLabel[selectedNode.kind] : 'NODE'}</span><h2>{breakableIdentifier(selectedNode?.label || 'No node')}</h2></div><div className="inspector-actions"><button className="sidebar-icon-button" onClick={() => setShowInspector(false)} aria-label="Hide inspector" title="Hide inspector"><span aria-hidden="true">⇥</span></button></div></div>{selectedNode && <><div className="health-card"><span className="health-icon">✓</span><div><strong>Parsed successfully</strong><small>No circular dependencies found</small></div></div><SelectedOutputColumns node={selectedNode} /><section className="inspect-section"><div className="section-title"><h3>OVERVIEW</h3></div><dl><div><dt>Type</dt><dd>{kindLabel[selectedNode.kind]}</dd></div><div><dt>Columns</dt><dd>{selectedNode.columns || '—'}</dd></div><div><dt>Upstream</dt><dd>{incoming.length}</dd></div><div><dt>Downstream</dt><dd>{outgoing.length}</dd></div></dl></section><UpstreamDependencies edges={incoming} nodes={result.nodes} onSelect={setSelected} />{incoming.some((edge) => edge.condition) && <section className="inspect-section join-section"><div className="section-title"><h3>JOIN CONDITIONS</h3><span>{incoming.filter((edge) => edge.condition).length}</span></div>{incoming.filter((edge) => edge.condition).slice(0, 3).map((edge) => <div className="join-code" key={edge.id}><span>{edge.kind} join</span>{edge.joinColumns?.length ? <div className="join-columns">{edge.joinColumns.map((column) => <b key={column}>⋈ {column}</b>)}</div> : null}<code>{edge.condition}</code></div>)}</section>}{selectedNode.sql && <section className="inspect-section sql-preview"><div className="section-title"><h3>SQL PREVIEW</h3><button onClick={() => navigator.clipboard?.writeText(selectedNode.sql)}>Copy</button></div><pre tabIndex={0}>{selectedNode.sql}</pre></section>}</>}<footer className="inspector-footer"><span><i />{result.cteCount} CTEs</span><span><i />{result.joinCount} joins</span><span><i />{result.nodes.filter((n) => n.kind === 'source' || n.kind === 'model').length} sources</span></footer></aside>}
+    </div><ProductGuide open={showGuide} onClose={() => setShowGuide(false)} />{notice && <div className="toast"><span>✓</span>{notice}</div>}
+  </main>;
+}
