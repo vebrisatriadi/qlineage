@@ -843,7 +843,7 @@ async function exportLineage(nodes: FlowNode[], edges: FlowEdge[], width: number
   if (blob) downloadBlob(blob, format);
 }
 
-const Canvas = memo(function Canvas({ result, selected, onSelect, query }: { result: ParseResult; selected: string; onSelect: (id: string) => void; query: string }) {
+const Canvas = memo(function Canvas({ result, selected, onSelect, multiSelected, setMultiSelected, query }: { result: ParseResult; selected: string; onSelect: (id: string) => void; multiSelected: Set<string>; setMultiSelected: React.Dispatch<React.SetStateAction<Set<string>>>; query: string }) {
   const defaultZoom = typeof window !== 'undefined' ? (window.innerWidth <= 480 ? 0.55 : window.innerWidth <= 860 ? 0.65 : window.innerWidth <= 1024 ? 0.72 : 0.78) : 0.78;
   const [viewport, setViewport] = useState({ zoom: defaultZoom, offset: { x: 18, y: 6 } });
   const [showLegend, setShowLegend] = useState(false);
@@ -856,7 +856,6 @@ const Canvas = memo(function Canvas({ result, selected, onSelect, query }: { res
   const viewportFrame = useRef<number | null>(null);
   const nodeFrame = useRef<number | null>(null);
   const pendingNodeMove = useRef<{ id: string; x: number; y: number } | null>(null);
-  const [multiSelected, setMultiSelected] = useState<Set<string>>(new Set());
   const [marquee, setMarquee] = useState<{ x1: number; y1: number; x2: number; y2: number } | null>(null);
   const marqueeRef = useRef<{ x1: number; y1: number; x2: number; y2: number } | null>(null);
   const groupDragOrigins = useRef<Map<string, { x: number; y: number }> | null>(null);
@@ -1190,7 +1189,11 @@ function ProductGuide({ activeSection, onClose }: { activeSection: string | null
 }
 
 export default function Home() {
-  const [sql, setSql] = useState(''), [parsedSql, setParsedSql] = useState(''), [selected, setSelected] = useState(''), [query, setQuery] = useState(''), [notice, setNotice] = useState(''), [validationErrors, setValidationErrors] = useState<string[]>([]);
+  const [sql, setSql] = useState(''), [parsedSql, setParsedSql] = useState(''), [selected, setSelected] = useState('');
+  const [multiSelected, setMultiSelected] = useState<Set<string>>(new Set());
+  const [query, setQuery] = useState('');
+  const [notice, setNotice] = useState('');
+  const [validationErrors, setValidationErrors] = useState<string[]>([]);
   const [showEditor, setShowEditor] = useState(true);
   const [showInspector, setShowInspector] = useState(false);
   const [guideTab, setGuideTab] = useState<string | null>(null);
@@ -1206,12 +1209,15 @@ export default function Home() {
   );
   const result = useMemo(() => parseSql(parsedSql), [parsedSql]);
   const selectedNode = useMemo(() => result.nodes.find((node) => node.id === selected), [result.nodes, selected]);
+  const groupNodes = useMemo(() => Array.from(multiSelected).map(id => result.nodes.find(n => n.id === id)).filter(Boolean) as FlowNode[], [multiSelected, result.nodes]);
   const { incoming, outgoing } = useMemo(() => ({ incoming: result.edges.filter((edge) => edge.to === selectedNode?.id), outgoing: result.edges.filter((edge) => edge.from === selectedNode?.id) }), [result.edges, selectedNode?.id]);
   const handleSelectNode = useCallback((id: string) => {
     setSelected(id);
-    if (id) setShowInspector(true);
-    else setShowInspector(false);
   }, []);
+  useEffect(() => {
+    if (selected || multiSelected.size > 0) setShowInspector(true);
+    else setShowInspector(false);
+  }, [selected, multiSelected.size]);
   useEffect(() => {
     const frame = window.requestAnimationFrame(() => {
       const savedTheme = window.localStorage.getItem('qlineage-theme');
@@ -1282,10 +1288,52 @@ export default function Home() {
       <aside className="editor-panel"><div className="panel-head"><div><span className="eyebrow">QUERY INPUT</span><h1>SQL Lineage Workspace</h1></div><button className="sidebar-icon-button" onClick={() => setShowEditor(false)} aria-label="Hide SQL editor" title="Hide SQL editor"><span aria-hidden="true">⇤</span></button></div><div className="code-wrap"><CodeMirror value={sql} width="100%" height="100%" extensions={editorExtensions} basicSetup={{ lineNumbers: true, highlightActiveLine: true, bracketMatching: true, closeBrackets: true, autocompletion: true, foldGutter: true }} onChange={(value) => { setSql(value); if (validationErrors.length) setValidationErrors([]); }} /></div>{validationErrors.length > 0 && <div className="validation-errors" role="alert"><strong>Invalid SQL</strong>{validationErrors.map((error) => <p key={error}>• {error}</p>)}</div>}<div className="editor-footer"><label className="upload-button">Import Query<input type="file" accept=".sql" onChange={upload} /></label><button className={`run-button ${validationErrors.length ? 'has-errors' : ''}`} onClick={visualize} title="Visualize (Cmd/Ctrl + Enter)" aria-keyshortcuts="Meta+Enter Control+Enter">Visualize</button></div></aside>
       {showEditor && <div className="sidebar-resizer left" style={{ left: leftWidth - 3 }} onMouseDown={() => setResizing('left')} role="separator" aria-label="Resize SQL editor" />}
       {!showEditor && <button className="open-editor sidebar-edge-icon" onClick={() => { setShowEditor(true); if (window.matchMedia('(max-width: 860px)').matches) setShowInspector(false); }} aria-label="Show SQL editor" title="Show SQL editor"><span aria-hidden="true">⇥</span></button>}
-      <Canvas result={result} selected={selectedNode?.id || ''} onSelect={handleSelectNode} query={query} />
+      <Canvas result={result} selected={selectedNode?.id || ''} onSelect={handleSelectNode} multiSelected={multiSelected} setMultiSelected={setMultiSelected} query={query} />
       {showInspector && <div className="sidebar-resizer right" style={{ right: rightWidth - 3 }} onMouseDown={() => setResizing('right')} role="separator" aria-label="Resize inspector" />}
       {!showInspector && <button className="open-inspector sidebar-edge-icon" onClick={() => { setShowInspector(true); if (window.matchMedia('(max-width: 860px)').matches) setShowEditor(false); }} aria-label="Show inspector" title="Show inspector"><span aria-hidden="true">⇤</span></button>}
-      {showInspector && <aside className="inspector-panel"><div className="inspector-head"><div><span className={`type-chip ${selectedNode?.kind}`}>{selectedNode ? kindLabel[selectedNode.kind] : 'NODE'}</span><h2>{breakableIdentifier(selectedNode?.label || 'No node')}</h2></div><div className="inspector-actions"><button className="sidebar-icon-button" onClick={() => setShowInspector(false)} aria-label="Hide inspector" title="Hide inspector"><span aria-hidden="true">⇥</span></button></div></div>{selectedNode && <><div className="health-card"><span className="health-icon">✓</span><div><strong>Parsed successfully</strong><small>No circular dependencies found</small></div></div><SelectedOutputColumns node={selectedNode} /><section className="inspect-section"><div className="section-title"><h3>OVERVIEW</h3></div><dl><div><dt>Type</dt><dd>{kindLabel[selectedNode.kind]}</dd></div><div><dt>Columns</dt><dd>{selectedNode.columns || '—'}</dd></div><div><dt>Upstream</dt><dd>{incoming.length}</dd></div><div><dt>Downstream</dt><dd>{outgoing.length}</dd></div></dl></section><UpstreamDependencies edges={incoming} nodes={result.nodes} onSelect={handleSelectNode} />{incoming.some((edge) => edge.condition) && <section className="inspect-section join-section"><div className="section-title"><h3>JOIN CONDITIONS</h3><span>{incoming.filter((edge) => edge.condition).length}</span></div>{incoming.filter((edge) => edge.condition).slice(0, 3).map((edge) => <div className="join-code" key={edge.id}><span>{edge.kind} join</span>{edge.joinColumns?.length ? <div className="join-columns">{edge.joinColumns.map((column) => <b key={column}>⋈ {column}</b>)}</div> : null}<code>{edge.condition}</code></div>)}</section>}{selectedNode.sql && <section className="inspect-section sql-preview"><div className="section-title"><h3>SQL PREVIEW</h3><button onClick={() => navigator.clipboard?.writeText(selectedNode.sql)}>Copy</button></div><pre tabIndex={0}>{selectedNode.sql}</pre></section>}</>}<footer className="inspector-footer"><span><i />{result.cteCount} CTEs</span><span><i />{result.joinCount} joins</span><span><i />{result.nodes.filter((n) => n.kind === 'source' || n.kind === 'model').length} sources</span></footer></aside>}
+      {showInspector && <aside className="inspector-panel">
+        {selectedNode ? (
+          <>
+            <div className="inspector-head"><div><span className={`type-chip ${selectedNode.kind}`}>{kindLabel[selectedNode.kind]}</span><h2>{breakableIdentifier(selectedNode.label)}</h2></div><div className="inspector-actions"><button className="sidebar-icon-button" onClick={() => { handleSelectNode(''); setMultiSelected(new Set()); }} aria-label="Hide inspector" title="Hide inspector"><span aria-hidden="true">⇥</span></button></div></div>
+            <div className="health-card"><span className="health-icon">✓</span><div><strong>Parsed successfully</strong><small>No circular dependencies found</small></div></div><SelectedOutputColumns node={selectedNode} />
+            <section className="inspect-section"><div className="section-title"><h3>OVERVIEW</h3></div><dl><div><dt>Type</dt><dd>{kindLabel[selectedNode.kind]}</dd></div><div><dt>Columns</dt><dd>{selectedNode.columns || '—'}</dd></div><div><dt>Upstream</dt><dd>{incoming.length}</dd></div><div><dt>Downstream</dt><dd>{outgoing.length}</dd></div></dl></section>
+            <UpstreamDependencies edges={incoming} nodes={result.nodes} onSelect={(id) => { handleSelectNode(id); setMultiSelected(new Set([id])); }} />
+            {incoming.some((edge) => edge.condition) && <section className="inspect-section join-section"><div className="section-title"><h3>JOIN CONDITIONS</h3><span>{incoming.filter((edge) => edge.condition).length}</span></div>{incoming.filter((edge) => edge.condition).slice(0, 3).map((edge) => <div className="join-code" key={edge.id}><span>{edge.kind} join</span>{edge.joinColumns?.length ? <div className="join-columns">{edge.joinColumns.map((column) => <b key={column}>⋈ {column}</b>)}</div> : null}<code>{edge.condition}</code></div>)}</section>}
+            {selectedNode.sql && <section className="inspect-section sql-preview"><div className="section-title"><h3>SQL PREVIEW</h3><button onClick={() => navigator.clipboard?.writeText(selectedNode.sql)}>Copy</button></div><pre tabIndex={0}>{selectedNode.sql}</pre></section>}
+          </>
+        ) : multiSelected.size > 0 ? (
+          <>
+            <div className="inspector-head">
+              <div><span className="type-chip group">GROUP SELECTION</span><h2>{multiSelected.size} nodes selected</h2></div>
+              <div className="inspector-actions"><button className="sidebar-icon-button" onClick={() => setMultiSelected(new Set())} aria-label="Hide inspector" title="Hide inspector"><span aria-hidden="true">⇥</span></button></div>
+            </div>
+            <section className="inspect-section upstream-section">
+              <div className="dependency-list" style={{ marginTop: '16px' }}>
+                {groupNodes.map((node) => (
+                  <div className="dependency-card" key={node.id}>
+                    <button onClick={() => { setMultiSelected(new Set([node.id])); handleSelectNode(node.id); }}>
+                      <i className={`mini-icon ${node.kind}`}>↳</i>
+                      <span><strong>{node.label}</strong><small>{kindLabel[node.kind]}</small></span>
+                      <b>›</b>
+                    </button>
+                    {node.fields.length ? (
+                      <div className="field-list">
+                        {node.fields.slice(0, 8).map((field) => (
+                          <div key={`${node.id}-${field.name}`}><code>{field.name}</code><span className={field.inferred ? '' : 'unknown'}>{field.type}</span></div>
+                        ))}
+                        {node.fields.length > 8 && <small>+{node.fields.length - 8} more columns</small>}
+                      </div>
+                    ) : <p className="field-empty">Schema information is not available.</p>}
+                  </div>
+                ))}
+              </div>
+            </section>
+          </>
+        ) : (
+          <div className="inspector-head"><div><span className="type-chip">NODE</span><h2>No node</h2></div><div className="inspector-actions"><button className="sidebar-icon-button" onClick={() => setShowInspector(false)}><span aria-hidden="true">⇥</span></button></div></div>
+        )}
+        <footer className="inspector-footer"><span><i />{result.cteCount} CTEs</span><span><i />{result.joinCount} joins</span><span><i />{result.nodes.filter((n) => n.kind === 'source' || n.kind === 'model').length} sources</span></footer>
+      </aside>}
     </div><ProductGuide activeSection={guideTab} onClose={() => setGuideTab(null)} />{notice && <div className="toast"><span>✓</span>{notice}</div>}
   </main>;
 }
