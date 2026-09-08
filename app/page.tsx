@@ -259,7 +259,12 @@ const sqlFoldExtension = foldService.of((state, lineStart, lineEnd) => {
   return ranges.get(lineStart) || (lineEnd !== lineStart ? ranges.get(state.doc.lineAt(lineStart).from) : null) || null;
 });
 
-const sqlEditorExtensions = [sqlLanguage(), sqlFoldExtension, sqlEditorTheme];
+const sqlEditorExtensions = [
+  sqlLanguage(),
+  sqlFoldExtension,
+  sqlEditorTheme,
+  EditorView.contentAttributes.of({ 'aria-label': 'SQL editor' }),
+];
 
 function cleanName(value: string) { return value.replace(/["'`]/g, '').trim(); }
 
@@ -653,7 +658,9 @@ function references(sql: string, subqueries = new Map<string, { label: string; s
   while ((match = regex.exec(normalized))) {
     const rawToken = match[2];
     const raw = cleanName(rawToken);
-    if (/^(select|unnest|lateral|flatten|table|values|generator)$/i.test(raw)) continue;
+    if (/^(select|unnest|lateral|flatten|table|values|generator|generate_series|generate_array|sequence|range|explode|posexplode|inline|json_table|xmltable|openrowset|openquery|changetable|containstable|freetexttable|predict)$/i.test(raw)) continue;
+    // Skip function calls: identifier immediately followed by '(' is a TVF/function, not a table
+    if (normalized[match.index + match[0].length] === '(') continue;
     const token = dbt.get(raw);
     const isFileBackedSource = /^(?:delta|parquet|orc|avro|json|csv|text|binaryfile)\.`/i.test(rawToken);
     const operator = match[1].toLowerCase();
@@ -837,7 +844,8 @@ async function exportLineage(nodes: FlowNode[], edges: FlowEdge[], width: number
 }
 
 const Canvas = memo(function Canvas({ result, selected, onSelect, query }: { result: ParseResult; selected: string; onSelect: (id: string) => void; query: string }) {
-  const [viewport, setViewport] = useState({ zoom: 0.78, offset: { x: 18, y: 6 } });
+  const defaultZoom = typeof window !== 'undefined' ? (window.innerWidth <= 480 ? 0.55 : window.innerWidth <= 860 ? 0.65 : window.innerWidth <= 1024 ? 0.72 : 0.78) : 0.78;
+  const [viewport, setViewport] = useState({ zoom: defaultZoom, offset: { x: 18, y: 6 } });
   const [showLegend, setShowLegend] = useState(false);
   const [showExportMenu, setShowExportMenu] = useState(false);
   const [hoveredEdge, setHoveredEdge] = useState<string | null>(null);
@@ -848,6 +856,11 @@ const Canvas = memo(function Canvas({ result, selected, onSelect, query }: { res
   const viewportFrame = useRef<number | null>(null);
   const nodeFrame = useRef<number | null>(null);
   const pendingNodeMove = useRef<{ id: string; x: number; y: number } | null>(null);
+  const [multiSelected, setMultiSelected] = useState<Set<string>>(new Set());
+  const [marquee, setMarquee] = useState<{ x1: number; y1: number; x2: number; y2: number } | null>(null);
+  const marqueeRef = useRef<{ x1: number; y1: number; x2: number; y2: number } | null>(null);
+  const groupDragOrigins = useRef<Map<string, { x: number; y: number }> | null>(null);
+  const pendingGroupMove = useRef<Record<string, { x: number; y: number }> | null>(null);
   const positionedNodes = useMemo(() => result.nodes.map((node) => ({ ...node, ...(nodePositions[node.id] || {}) })), [result.nodes, nodePositions]);
   const map = useMemo(() => new Map(positionedNodes.map((node) => [node.id, node])), [positionedNodes]);
   const { maxX, maxY } = useMemo(() => positionedNodes.reduce((bounds, node) => ({ maxX: Math.max(bounds.maxX, node.x + 260), maxY: Math.max(bounds.maxY, node.y + 140) }), { maxX: 1100, maxY: 680 }), [positionedNodes]);
@@ -874,19 +887,75 @@ const Canvas = memo(function Canvas({ result, selected, onSelect, query }: { res
     if (viewportFrame.current !== null) cancelAnimationFrame(viewportFrame.current);
     if (nodeFrame.current !== null) cancelAnimationFrame(nodeFrame.current);
   }, []);
-  const startDrag = (event: ReactMouseEvent<HTMLDivElement>) => { if (!(event.target as HTMLElement).closest('.flow-node,button')) drag.current = { x: event.clientX, y: event.clientY, ox: viewportRef.current.offset.x, oy: viewportRef.current.offset.y }; };
-  const startNodeDrag = (event: ReactMouseEvent<HTMLButtonElement>, node: FlowNode) => { event.preventDefault(); event.stopPropagation(); nodeDrag.current = { id: node.id, x: node.x, y: node.y, pointerX: event.clientX, pointerY: event.clientY }; };
+  const startDrag = (event: ReactMouseEvent<HTMLDivElement>) => {
+    if ((event.target as HTMLElement).closest('.flow-node,button')) return;
+    if (event.metaKey || event.ctrlKey) {
+      const rect = event.currentTarget.getBoundingClientRect();
+      const gx = (event.clientX - rect.left - viewportRef.current.offset.x) / viewportRef.current.zoom;
+      const gy = (event.clientY - rect.top - viewportRef.current.offset.y) / viewportRef.current.zoom;
+      marqueeRef.current = { x1: gx, y1: gy, x2: gx, y2: gy };
+      setMarquee(marqueeRef.current);
+      if (selected) {
+        onSelect('');
+        setMultiSelected(new Set()); // Drop single selection from group when starting marquee
+      }
+    } else {
+      drag.current = { x: event.clientX, y: event.clientY, ox: viewportRef.current.offset.x, oy: viewportRef.current.offset.y };
+      setMultiSelected(new Set());
+      if (selected) onSelect('');
+    }
+  };
+  const startNodeDrag = (event: ReactMouseEvent<HTMLButtonElement>, node: FlowNode) => {
+    event.preventDefault(); event.stopPropagation();
+    nodeDrag.current = { id: node.id, x: node.x, y: node.y, pointerX: event.clientX, pointerY: event.clientY };
+    if (multiSelected.has(node.id) && multiSelected.size > 1) {
+      const origins = new Map<string, { x: number; y: number }>();
+      positionedNodes.forEach((n) => { if (multiSelected.has(n.id)) origins.set(n.id, { x: n.x, y: n.y }); });
+      groupDragOrigins.current = origins;
+      if (selected) onSelect('');
+    } else {
+      groupDragOrigins.current = null;
+    }
+  };
   const moveDrag = (event: ReactMouseEvent<HTMLDivElement>) => {
-    if (nodeDrag.current) {
-      const active = nodeDrag.current, zoom = viewportRef.current.zoom;
-      pendingNodeMove.current = { id: active.id, x: Math.max(12, active.x + (event.clientX - active.pointerX) / zoom), y: Math.max(12, active.y + (event.clientY - active.pointerY) / zoom) };
-      if (nodeFrame.current === null) nodeFrame.current = requestAnimationFrame(() => {
-        nodeFrame.current = null;
-        const next = pendingNodeMove.current;
-        if (next) setNodePositions((positions) => ({ ...positions, [next.id]: { x: next.x, y: next.y } }));
-      });
+    // Marquee selection active
+    if (marqueeRef.current) {
+      const rect = event.currentTarget.getBoundingClientRect();
+      const gx = (event.clientX - rect.left - viewportRef.current.offset.x) / viewportRef.current.zoom;
+      const gy = (event.clientY - rect.top - viewportRef.current.offset.y) / viewportRef.current.zoom;
+      marqueeRef.current = { ...marqueeRef.current, x2: gx, y2: gy };
+      setMarquee({ ...marqueeRef.current });
       return;
     }
+    // Node drag (group or single)
+    if (nodeDrag.current) {
+      const active = nodeDrag.current, zoom = viewportRef.current.zoom;
+      const dx = (event.clientX - active.pointerX) / zoom;
+      const dy = (event.clientY - active.pointerY) / zoom;
+      if (groupDragOrigins.current) {
+        // Group drag: move all multi-selected nodes
+        const updates: Record<string, { x: number; y: number }> = {};
+        groupDragOrigins.current.forEach((origin, id) => {
+          updates[id] = { x: Math.max(12, origin.x + dx), y: Math.max(12, origin.y + dy) };
+        });
+        pendingGroupMove.current = updates;
+        if (nodeFrame.current === null) nodeFrame.current = requestAnimationFrame(() => {
+          nodeFrame.current = null;
+          const next = pendingGroupMove.current;
+          if (next) setNodePositions((positions) => ({ ...positions, ...next }));
+        });
+      } else {
+        // Single node drag
+        pendingNodeMove.current = { id: active.id, x: Math.max(12, active.x + dx), y: Math.max(12, active.y + dy) };
+        if (nodeFrame.current === null) nodeFrame.current = requestAnimationFrame(() => {
+          nodeFrame.current = null;
+          const next = pendingNodeMove.current;
+          if (next) setNodePositions((positions) => ({ ...positions, [next.id]: { x: next.x, y: next.y } }));
+        });
+      }
+      return;
+    }
+    // Canvas pan
     if (drag.current) scheduleViewport({ ...viewportRef.current, offset: { x: drag.current.ox + event.clientX - drag.current.x, y: drag.current.oy + event.clientY - drag.current.y } });
   };
   const zoomWithWheel = (event: ReactWheelEvent<HTMLDivElement>) => {
@@ -898,9 +967,31 @@ const Canvas = memo(function Canvas({ result, selected, onSelect, query }: { res
     const graphX = (pointerX - current.offset.x) / current.zoom, graphY = (pointerY - current.offset.y) / current.zoom;
     scheduleViewport({ zoom: nextZoom, offset: { x: pointerX - graphX * nextZoom, y: pointerY - graphY * nextZoom } });
   };
+  const endDrag = () => {
+    drag.current = null;
+    nodeDrag.current = null;
+    groupDragOrigins.current = null;
+    pendingGroupMove.current = null;
+    if (marqueeRef.current) {
+      const { x1, y1, x2, y2 } = marqueeRef.current;
+      const minX = Math.min(x1, x2), maxX = Math.max(x1, x2);
+      const minY = Math.min(y1, y2), maxY = Math.max(y1, y2);
+      setMultiSelected((prev) => {
+        const next = new Set(prev);
+        positionedNodes.forEach((node) => {
+          if (node.x < maxX && node.x + 226 > minX && node.y < maxY && node.y + 96 > minY) {
+            next.add(node.id);
+          }
+        });
+        return next;
+      });
+      marqueeRef.current = null;
+      setMarquee(null);
+    }
+  };
   return <section className="canvas-shell">
     <div className="canvas-toolbar"><div className="export-actions"><button className="export-button" onClick={() => setShowExportMenu((open) => !open)} aria-expanded={showExportMenu}>Export <b aria-hidden="true">⌄</b></button>{showExportMenu && <div className="export-menu" role="menu"><button role="menuitem" onClick={() => { setShowExportMenu(false); void exportLineage(positionedNodes, result.edges, maxX, maxY, 'svg'); }}>SVG</button><button role="menuitem" onClick={() => { setShowExportMenu(false); void exportLineage(positionedNodes, result.edges, maxX, maxY, 'png'); }}>PNG</button><button role="menuitem" onClick={() => { setShowExportMenu(false); void exportLineage(positionedNodes, result.edges, maxX, maxY, 'jpg'); }}>JPG</button></div>}</div></div>
-    <div className="canvas" onWheel={zoomWithWheel} onMouseDown={startDrag} onMouseMove={moveDrag} onMouseUp={() => { drag.current = null; nodeDrag.current = null; }} onMouseLeave={() => { drag.current = null; nodeDrag.current = null; }}>
+    <div className="canvas" onWheel={zoomWithWheel} onMouseDown={startDrag} onMouseMove={moveDrag} onMouseUp={endDrag} onMouseLeave={endDrag} onTouchStart={(event) => { const touch = event.touches[0]; if (touch && !(event.target as HTMLElement).closest('.flow-node,button')) { drag.current = { x: touch.clientX, y: touch.clientY, ox: viewportRef.current.offset.x, oy: viewportRef.current.offset.y }; setMultiSelected(new Set()); if (selected) onSelect(''); } }} onTouchMove={(event) => { const touch = event.touches[0]; if (touch && drag.current) scheduleViewport({ ...viewportRef.current, offset: { x: drag.current.ox + touch.clientX - drag.current.x, y: drag.current.oy + touch.clientY - drag.current.y } }); }} onTouchEnd={endDrag}>
       <div className="canvas-grid" />
       {showLegend && <aside className="legend-popover">
         <div className="legend-popover-head"><strong>Graph legend</strong><button onClick={() => setShowLegend(false)} aria-label="Close legend">×</button></div>
@@ -909,11 +1000,12 @@ const Canvas = memo(function Canvas({ result, selected, onSelect, query }: { res
       </aside>}
       <div className="graph" style={{ width: maxX, height: maxY, transform: `translate(${viewport.offset.x}px, ${viewport.offset.y}px) scale(${viewport.zoom})` }}>
         <svg className="edges" width={maxX} height={maxY} aria-hidden="true"><defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" /></marker></defs>
-          {result.edges.map((edge) => { const from = map.get(edge.from), to = map.get(edge.to); if (!from || !to) return null; const x1 = from.x + 226, y1 = from.y + 54, x2 = to.x, y2 = to.y + 54, bend = Math.max(60, (x2 - x1) * .5), isActive = selected === edge.from || selected === edge.to || hoveredEdge === edge.id; return <path key={edge.id} onMouseEnter={() => setHoveredEdge(edge.id)} onMouseLeave={() => setHoveredEdge((current) => current === edge.id ? null : current)} className={`edge edge-${edge.kind} ${isActive ? 'is-active' : ''} ${matches(edge.from) && matches(edge.to) ? '' : 'edge-muted'}`} d={`M ${x1} ${y1} C ${x1 + bend} ${y1}, ${x2 - bend} ${y2}, ${x2} ${y2}`} markerEnd="url(#arrow)" />; })}
+          {result.edges.map((edge) => { const from = map.get(edge.from), to = map.get(edge.to); if (!from || !to) return null; const x1 = from.x + 226, y1 = from.y + 54, x2 = to.x, y2 = to.y + 54, bend = Math.max(60, (x2 - x1) * .5), isActive = selected === edge.from || selected === edge.to || hoveredEdge === edge.id || multiSelected.has(edge.from) || multiSelected.has(edge.to); return <path key={edge.id} onMouseEnter={() => setHoveredEdge(edge.id)} onMouseLeave={() => setHoveredEdge((current) => current === edge.id ? null : current)} className={`edge edge-${edge.kind} ${isActive ? 'is-active' : ''} ${matches(edge.from) && matches(edge.to) ? '' : 'edge-muted'}`} d={`M ${x1} ${y1} C ${x1 + bend} ${y1}, ${x2 - bend} ${y2}, ${x2} ${y2}`} markerEnd="url(#arrow)" />; })}
         </svg>
-        {positionedNodes.map((node) => { const incoming = incomingByNode.get(node.id) || [], joinCount = incoming.reduce((count, edge) => count + Number(!['from', 'filter'].includes(edge.kind)), 0), columnHint = node.columns ? `${node.columns} columns` : node.kind === 'source' ? 'Source relation' : node.kind === 'subquery' ? 'Nested SELECT' : 'Referenced model'; return <button key={node.id} className={`flow-node kind-${node.kind} ${selected === node.id ? 'is-selected' : ''} ${matches(node.id) ? '' : 'is-muted'}`} style={{ left: node.x, top: node.y }} onMouseDown={(event) => startNodeDrag(event, node)} onClick={() => onSelect(node.id)}><span className="node-top"><i className={`node-icon ${node.kind}`}>{node.kind === 'output' ? '✓' : node.kind === 'cte' ? 'C' : node.kind === 'subquery' ? 'S' : '▦'}</i><span>{kindLabel[node.kind]}</span></span><strong title={node.label}>{node.label}</strong><span className="node-meta">{columnHint}{joinCount > 0 && <em>{joinCount} joins</em>}</span>{node.joinFields.length > 0 && <span className="node-join-fields" title={node.joinFields.join(' · ')}>⋈ {node.joinFields.slice(0, 2).join(' · ')}{node.joinFields.length > 2 ? ` +${node.joinFields.length - 2}` : ''}</span>}<i className="port port-in" /><i className="port port-out" /></button>; })}
+        {marquee && <div className="marquee-selection" style={{ left: Math.min(marquee.x1, marquee.x2), top: Math.min(marquee.y1, marquee.y2), width: Math.abs(marquee.x2 - marquee.x1), height: Math.abs(marquee.y2 - marquee.y1) }} />}
+        {positionedNodes.map((node) => { const incoming = incomingByNode.get(node.id) || [], joinCount = incoming.reduce((count, edge) => count + Number(!['from', 'filter'].includes(edge.kind)), 0), columnHint = node.columns ? `${node.columns} columns` : node.kind === 'source' ? 'Source relation' : node.kind === 'subquery' ? 'Nested SELECT' : 'Referenced model'; return <button key={node.id} className={`flow-node kind-${node.kind} ${selected === node.id ? 'is-selected' : ''} ${multiSelected.has(node.id) ? 'is-multi-selected' : ''} ${matches(node.id) ? '' : 'is-muted'}`} style={{ left: node.x, top: node.y }} onMouseDown={(event) => startNodeDrag(event, node)} onClick={(event) => { if (event.metaKey || event.ctrlKey) { if (selected) onSelect(''); setMultiSelected((prev) => { const next = new Set(prev); if (next.has(node.id)) next.delete(node.id); else next.add(node.id); return next; }); } else { setMultiSelected(new Set([node.id])); onSelect(node.id); } }}><span className="node-top"><i className={`node-icon ${node.kind}`}>{node.kind === 'output' ? '✓' : node.kind === 'cte' ? 'C' : node.kind === 'subquery' ? 'S' : '▦'}</i><span>{kindLabel[node.kind]}</span></span><strong title={node.label}>{node.label}</strong><span className="node-meta">{columnHint}{joinCount > 0 && <em>{joinCount} joins</em>}</span>{node.joinFields.length > 0 && <span className="node-join-fields" title={node.joinFields.join(' · ')}>⋈ {node.joinFields.slice(0, 2).join(' · ')}{node.joinFields.length > 2 ? ` +${node.joinFields.length - 2}` : ''}</span>}<i className="port port-in" /><i className="port port-out" /></button>; })}
       </div>
-      <div className="zoom-controls"><button onClick={() => scheduleViewport({ ...viewportRef.current, zoom: Math.min(1.3, viewportRef.current.zoom + .1) })} aria-label="Zoom in">+</button><span>{Math.round(viewport.zoom * 100)}%</span><button onClick={() => scheduleViewport({ ...viewportRef.current, zoom: Math.max(.45, viewportRef.current.zoom - .1) })} aria-label="Zoom out">−</button><button onClick={() => scheduleViewport({ zoom: .78, offset: { x: 18, y: 6 } })} aria-label="Reset view">⌖</button></div>
+      <div className="zoom-controls"><button onClick={() => scheduleViewport({ ...viewportRef.current, zoom: Math.min(1.3, viewportRef.current.zoom + .1) })} aria-label="Zoom in">+</button><span>{Math.round(viewport.zoom * 100)}%</span><button onClick={() => scheduleViewport({ ...viewportRef.current, zoom: Math.max(.45, viewportRef.current.zoom - .1) })} aria-label="Zoom out">−</button><button onClick={() => scheduleViewport({ zoom: defaultZoom, offset: { x: 18, y: 6 } })} aria-label="Reset view">⌖</button></div>
       <button className={`legend-corner-button ${showLegend ? 'active' : ''}`} onClick={() => setShowLegend((open) => !open)} aria-expanded={showLegend} aria-label="Toggle graph legend">Legend <span>{showLegend ? '×' : '?'}</span></button>
     </div>
   </section>;
@@ -948,63 +1040,150 @@ const SelectedOutputColumns = memo(function SelectedOutputColumns({ node }: { no
   </section>;
 });
 
-function ProductGuide({ open, onClose }: { open: boolean; onClose: () => void }) {
+function ProductGuide({ activeSection, onClose }: { activeSection: string | null; onClose: () => void }) {
+  const [activeTab, setActiveTab] = useState('overview');
+  
+  useEffect(() => {
+    if (activeSection) {
+      if (activeSection === 'overview') setActiveTab('overview');
+      else if (activeSection === 'features') setActiveTab('features');
+      else if (activeSection === 'workflow') setActiveTab('workflow');
+    }
+  }, [activeSection]);
+
+  const open = activeSection !== null;
+
   return <>
     {open && <button className="guide-backdrop" onClick={onClose} aria-label="Close QLineage guide" />}
     <aside className={`product-guide ${open ? 'is-open' : ''}`} aria-hidden={!open} aria-labelledby="guide-title">
       <div className="guide-header">
-        <div><span className="eyebrow">QLINEAGE GUIDE</span><h2 id="guide-title">Understand complex SQL with visual lineage</h2></div>
+        <div>
+          <span className="eyebrow">
+            {activeSection === 'overview' ? 'QLINEAGE GUIDE' : activeSection === 'features' ? 'CORE FEATURES' : 'HOW IT WORKS'}
+          </span>
+          <h2 id="guide-title">
+            {activeSection === 'overview' ? 'Understand complex SQL with visual lineage' : 
+             activeSection === 'features' ? 'Explore queries, tables, and dependencies' : 
+             'Turn nested queries into readable graphs'}
+          </h2>
+        </div>
         <button className="sidebar-icon-button" onClick={onClose} aria-label="Close QLineage guide"><span aria-hidden="true">×</span></button>
       </div>
       <nav className="guide-nav" aria-label="QLineage guide sections">
-        <a href="#overview">Product introduction</a>
-        <a href="#features">Lineage capabilities</a>
-        <a href="#workflow">Visualization workflow</a>
-        <a href="#use-cases">Practical use cases</a>
-        <a href="#faq">Common questions</a>
-        <a href="#resources">SQL learning resources</a>
+        {activeSection === 'overview' && (
+          <button className={activeTab === 'overview' ? 'is-active' : ''} onClick={() => setActiveTab('overview')}>Product introduction</button>
+        )}
+        {activeSection === 'features' && (
+          <>
+            <button className={activeTab === 'features' ? 'is-active' : ''} onClick={() => setActiveTab('features')}>Lineage capabilities</button>
+            <button className={activeTab === 'use-cases' ? 'is-active' : ''} onClick={() => setActiveTab('use-cases')}>Practical use cases</button>
+            <button className={activeTab === 'sql-support' ? 'is-active' : ''} onClick={() => setActiveTab('sql-support')}>Supported SQL patterns</button>
+          </>
+        )}
+        {activeSection === 'workflow' && (
+          <>
+            <button className={activeTab === 'workflow' ? 'is-active' : ''} onClick={() => setActiveTab('workflow')}>Visualization workflow</button>
+            <button className={activeTab === 'privacy' ? 'is-active' : ''} onClick={() => setActiveTab('privacy')}>Privacy & Limitations</button>
+            <button className={activeTab === 'faq' ? 'is-active' : ''} onClick={() => setActiveTab('faq')}>Common questions</button>
+            <button className={activeTab === 'resources' ? 'is-active' : ''} onClick={() => setActiveTab('resources')}>Learning resources</button>
+          </>
+        )}
       </nav>
       <div className="guide-content">
-        <section id="overview">
-          <h3>SQL lineage workspace</h3>
-          <p>QLineage is a SQL lineage workspace for analysts, analytics engineers, and data teams that need to understand a query before changing it. Paste a query or import a SQL file, then turn nested logic into an interactive dependency graph. The graph makes sources, common table expressions, subqueries, joins, filters, and final outputs easier to trace than they are in a long editor window. Use it during code review, incident investigation, migration planning, documentation, or onboarding when the path from raw tables to a published result is not obvious.</p>
-          <a className="guide-next-link" href="#features">Continue to supported lineage features →</a>
-        </section>
-        <section id="features">
-          <h3>Explore dependencies and columns</h3>
-          <p>Each node represents a meaningful stage in the query. Select a node to inspect its type, referenced columns, upstream inputs, downstream consumers, join conditions, and SQL preview. Relationship labels show how datasets connect, while search helps you find a table or transformation in a crowded graph. QLineage recognizes CTEs, recursive CTEs, nested subqueries, dbt-style model references, source references, and common join patterns used in Snowflake, BigQuery, Redshift, Databricks, and PostgreSQL workflows. Type hints are inferred from expressions and clearly marked when a schema or dbt manifest would be required for certainty.</p>
-          <a className="guide-next-link" href="#workflow">See the step-by-step visualization process →</a>
-        </section>
-        <section id="workflow">
-          <h3>From SQL text to a readable graph</h3>
-          <p>Start in the query input panel and add the SQL you want to inspect. Choose Visualize, or press Command–Enter on macOS and Control–Enter on Windows or Linux. QLineage validates the statement, maps the dependency chain, and opens the inspector when parsing succeeds. You can pan and zoom across the canvas, drag nodes into a clearer arrangement, hide sidebars for more room, switch between light and dark themes, and export the result for a design review or technical discussion. All analysis runs in the workspace, so you can explore structure without connecting a production database.</p>
-          <a className="guide-next-link" href="#resources">Browse recommended SQL references →</a>
-        </section>
-        <section id="use-cases">
-          <h3>Use lineage during everyday data work</h3>
-          <p>Lineage is useful whenever a small SQL change might affect a larger reporting chain. Before renaming a field, review its downstream consumers and the joins that carry it into the final output. During an incident, begin with the incorrect metric and work upstream to identify the source or transformation most likely to explain the result. Migration teams can compare the visible dependency chain with their warehouse inventory before moving models between platforms. Reviewers can also use an exported graph beside a pull request, giving everyone a shared picture of the proposed logic instead of asking each person to reconstruct the query mentally.</p>
-        </section>
-        <section id="sql-support">
-          <h3>Understand supported SQL patterns</h3>
-          <p>QLineage focuses on structural analysis rather than executing statements. It recognizes common SELECT queries, table references, aliases, nested subqueries, common table expressions, recursive CTEs, joins, filters, projections, and dbt-style model or source references. The visualizer is designed to be helpful across popular analytics dialects, although exact vendor syntax can vary. A parsed graph describes relationships found in the submitted text; it does not contact Snowflake, BigQuery, Redshift, Databricks, PostgreSQL, or another warehouse to retrieve metadata. When column types depend on a database schema, the inspector reports that uncertainty rather than presenting a guessed type as authoritative.</p>
-        </section>
-        <section id="privacy">
-          <h3>Review queries without a database connection</h3>
-          <p>The workspace analyzes pasted and imported SQL directly in the browser. It does not require database credentials, open a connection to a production warehouse, or execute the query against live data. Importing a file reads its text so the visualizer can build the graph; the original file remains under the control of the browser session. This makes QLineage suitable for exploring query structure when direct warehouse access is unnecessary or inappropriate. Teams should still follow their own security policies: remove secrets, personal data, and sensitive literal values before sharing screenshots or exported diagrams with people who should not see the original logic.</p>
-        </section>
-        <section id="limitations">
-          <h3>Know when to verify the result</h3>
-          <p>A lineage graph is an aid for understanding code, not a replacement for a warehouse compiler, query plan, schema catalog, or production test. Dynamically generated SQL, stored procedures, macros with runtime branches, temporary objects, unusual vendor extensions, and references resolved outside the submitted text may not be fully represented. Inferred columns can also be incomplete when a query uses a wildcard or depends on metadata that is not present. Use the graph to locate important relationships, then confirm high-risk changes with the database engine, dbt manifest, catalog, automated tests, and code owners responsible for the affected models.</p>
-        </section>
-        <section id="faq">
-          <h3>Common questions about QLineage</h3>
-          <p>You do not need an account or database connection to inspect a query in the workspace. Start with a complete SELECT statement for the clearest graph, although individual CTE chains and partial analytical queries can still be useful. If the result is empty, check the validation message and confirm that the input contains a recognizable source and projection. If a node appears incomplete, inspect its SQL preview and remember that schema-dependent fields may require external metadata. Use the search box to locate a relation in a large graph, the inspector to review its inputs, and the export menu when you need a durable visual for documentation or discussion.</p>
-        </section>
-        <section id="resources">
-          <h3>Learn the SQL patterns behind the graph</h3>
-          <p>For deeper context, read the official <a href="https://docs.getdbt.com/docs/build/sql-models" target="_blank" rel="noreferrer">dbt guide to SQL models</a> or the <a href="https://www.postgresql.org/docs/current/queries-with.html" target="_blank" rel="noreferrer">PostgreSQL guide to WITH queries</a>. These references explain two of the core patterns represented in a lineage graph. QLineage complements those resources by showing how the pieces of a specific query connect, helping reviewers identify unexpected dependencies, risky joins, and transformation stages that deserve closer testing.</p>
-          <a className="guide-next-link" href="#workspace" onClick={onClose}>Return to the interactive SQL workspace →</a>
-        </section>
+        {activeTab === 'overview' && (
+          <section id="overview">
+            <h3>SQL lineage workspace</h3>
+            <p>QLineage is a visual workspace designed for data teams to understand complex SQL queries before modifying them. Instead of reading thousands of lines of SQL, you can:</p>
+            <ul className="guide-features-list">
+              <li><strong>Visualize logic:</strong> Turn nested queries, CTEs, and joins into an interactive graph.</li>
+              <li><strong>Trace dependencies:</strong> See exactly where a column comes from and where it goes.</li>
+              <li><strong>Debug faster:</strong> Quickly spot unexpected joins, missing filters, or circular dependencies.</li>
+            </ul>
+            <p>Perfect for code reviews, incident investigations, and onboarding new team members.</p>
+          </section>
+        )}
+        {activeTab === 'features' && (
+          <section id="features">
+            <h3>Explore dependencies and columns</h3>
+            <p>QLineage maps out every stage of your query into interactive nodes:</p>
+            <div className="feature-grid">
+              <div className="feature-card">
+                <span className="feature-icon">🔍</span>
+                <strong>Deep Inspection</strong>
+                <span>Select any node to view its referenced columns, upstream inputs, and downstream consumers.</span>
+              </div>
+              <div className="feature-card">
+                <span className="feature-icon">🔗</span>
+                <strong>Join Analysis</strong>
+                <span>Review exact join conditions and connected keys between datasets.</span>
+              </div>
+              <div className="feature-card">
+                <span className="feature-icon">🧩</span>
+                <strong>Dialect Support</strong>
+                <span>Recognizes CTEs, subqueries, and dbt models across Snowflake, BigQuery, Redshift, and PostgreSQL.</span>
+              </div>
+            </div>
+          </section>
+        )}
+        {activeTab === 'use-cases' && (
+          <section id="use-cases">
+            <h3>Use lineage during everyday data work</h3>
+            <p>Lineage is useful whenever a small SQL change might affect a larger reporting chain. Before renaming a field, review its downstream consumers and the joins that carry it into the final output. During an incident, begin with the incorrect metric and work upstream to identify the source or transformation most likely to explain the result. Migration teams can compare the visible dependency chain with their warehouse inventory before moving models between platforms. Reviewers can also use an exported graph beside a pull request, giving everyone a shared picture of the proposed logic instead of asking each person to reconstruct the query mentally.</p>
+          </section>
+        )}
+        {activeTab === 'sql-support' && (
+          <section id="sql-support">
+            <h3>Understand supported SQL patterns</h3>
+            <p>QLineage focuses on structural analysis rather than executing statements. It recognizes common SELECT queries, table references, aliases, nested subqueries, common table expressions, recursive CTEs, joins, filters, projections, and dbt-style model or source references. The visualizer is designed to be helpful across popular analytics dialects, although exact vendor syntax can vary. A parsed graph describes relationships found in the submitted text; it does not contact Snowflake, BigQuery, Redshift, Databricks, PostgreSQL, or another warehouse to retrieve metadata. When column types depend on a database schema, the inspector reports that uncertainty rather than presenting a guessed type as authoritative.</p>
+          </section>
+        )}
+        {activeTab === 'workflow' && (
+          <section id="workflow">
+            <h3>From SQL text to a readable graph</h3>
+            <ol className="workflow-steps">
+              <li>
+                <strong>1. Input your SQL</strong>
+                <span>Paste your query or upload a .sql file into the left editor panel.</span>
+              </li>
+              <li>
+                <strong>2. Visualize</strong>
+                <span>Click the "Visualize" button or press <code>Cmd/Ctrl + Enter</code> to generate the dependency graph.</span>
+              </li>
+              <li>
+                <strong>3. Explore & Organize</strong>
+                <span>Pan and zoom around the canvas. Drag nodes (or <code>Ctrl+Click</code> multiple nodes) to organize the layout.</span>
+              </li>
+              <li>
+                <strong>4. Export & Share</strong>
+                <span>Export the graph as an SVG, PNG, or JPG for documentation and code reviews.</span>
+              </li>
+            </ol>
+          </section>
+        )}
+        {activeTab === 'privacy' && (
+          <>
+            <section id="privacy">
+              <h3>Review queries without a database connection</h3>
+              <p>The workspace analyzes pasted and imported SQL directly in the browser. It does not require database credentials, open a connection to a production warehouse, or execute the query against live data. Importing a file reads its text so the visualizer can build the graph; the original file remains under the control of the browser session. This makes QLineage suitable for exploring query structure when direct warehouse access is unnecessary or inappropriate. Teams should still follow their own security policies: remove secrets, personal data, and sensitive literal values before sharing screenshots or exported diagrams with people who should not see the original logic.</p>
+            </section>
+            <section id="limitations">
+              <h3>Know when to verify the result</h3>
+              <p>A lineage graph is an aid for understanding code, not a replacement for a warehouse compiler, query plan, schema catalog, or production test. Dynamically generated SQL, stored procedures, macros with runtime branches, temporary objects, unusual vendor extensions, and references resolved outside the submitted text may not be fully represented. Inferred columns can also be incomplete when a query uses a wildcard or depends on metadata that is not present. Use the graph to locate important relationships, then confirm high-risk changes with the database engine, dbt manifest, catalog, automated tests, and code owners responsible for the affected models.</p>
+            </section>
+          </>
+        )}
+        {activeTab === 'faq' && (
+          <section id="faq">
+            <h3>Common questions about QLineage</h3>
+            <p>You do not need an account or database connection to inspect a query in the workspace. Start with a complete SELECT statement for the clearest graph, although individual CTE chains and partial analytical queries can still be useful. If the result is empty, check the validation message and confirm that the input contains a recognizable source and projection. If a node appears incomplete, inspect its SQL preview and remember that schema-dependent fields may require external metadata. Use the search box to locate a relation in a large graph, the inspector to review its inputs, and the export menu when you need a durable visual for documentation or discussion.</p>
+          </section>
+        )}
+        {activeTab === 'resources' && (
+          <section id="resources">
+            <h3>Learn the SQL patterns behind the graph</h3>
+            <p>For deeper context, read the official <a href="https://docs.getdbt.com/docs/build/sql-models" target="_blank" rel="noreferrer">dbt guide to SQL models</a> or the <a href="https://www.postgresql.org/docs/current/queries-with.html" target="_blank" rel="noreferrer">PostgreSQL guide to WITH queries</a>. These references explain two of the core patterns represented in a lineage graph. QLineage complements those resources by showing how the pieces of a specific query connect, helping reviewers identify unexpected dependencies, risky joins, and transformation stages that deserve closer testing.</p>
+          </section>
+        )}
       </div>
     </aside>
   </>;
@@ -1014,7 +1193,7 @@ export default function Home() {
   const [sql, setSql] = useState(''), [parsedSql, setParsedSql] = useState(''), [selected, setSelected] = useState(''), [query, setQuery] = useState(''), [notice, setNotice] = useState(''), [validationErrors, setValidationErrors] = useState<string[]>([]);
   const [showEditor, setShowEditor] = useState(true);
   const [showInspector, setShowInspector] = useState(false);
-  const [showGuide, setShowGuide] = useState(false);
+  const [guideTab, setGuideTab] = useState<string | null>(null);
   const [darkMode, setDarkMode] = useState(false);
   const [leftWidth, setLeftWidth] = useState(388);
   const [rightWidth, setRightWidth] = useState(306);
@@ -1026,8 +1205,13 @@ export default function Home() {
     [darkMode],
   );
   const result = useMemo(() => parseSql(parsedSql), [parsedSql]);
-  const selectedNode = useMemo(() => result.nodes.find((node) => node.id === selected) || result.nodes[0], [result.nodes, selected]);
+  const selectedNode = useMemo(() => result.nodes.find((node) => node.id === selected), [result.nodes, selected]);
   const { incoming, outgoing } = useMemo(() => ({ incoming: result.edges.filter((edge) => edge.to === selectedNode?.id), outgoing: result.edges.filter((edge) => edge.from === selectedNode?.id) }), [result.edges, selectedNode?.id]);
+  const handleSelectNode = useCallback((id: string) => {
+    setSelected(id);
+    if (id) setShowInspector(true);
+    else setShowInspector(false);
+  }, []);
   useEffect(() => {
     const frame = window.requestAnimationFrame(() => {
       const savedTheme = window.localStorage.getItem('qlineage-theme');
@@ -1035,11 +1219,35 @@ export default function Home() {
     });
     return () => window.cancelAnimationFrame(frame);
   }, []);
+  useEffect(() => {
+    const compactLayout = window.matchMedia('(max-width: 860px)');
+    const tabletLayout = window.matchMedia('(max-width: 1024px)');
+    const closePanelsOnCompactLayout = () => {
+      if (compactLayout.matches) {
+        setShowEditor(false);
+        setShowInspector(false);
+      }
+      if (tabletLayout.matches) {
+        setLeftWidth(Math.min(320, window.innerWidth * 0.38));
+        setRightWidth(Math.min(280, window.innerWidth * 0.32));
+      }
+    };
+    closePanelsOnCompactLayout();
+    compactLayout.addEventListener('change', closePanelsOnCompactLayout);
+    tabletLayout.addEventListener('change', closePanelsOnCompactLayout);
+    return () => {
+      compactLayout.removeEventListener('change', closePanelsOnCompactLayout);
+      tabletLayout.removeEventListener('change', closePanelsOnCompactLayout);
+    };
+  }, []);
   const toggleDarkMode = () => setDarkMode((current) => {
     window.localStorage.setItem('qlineage-theme', current ? 'light' : 'dark');
     return !current;
   });
-  const openGuide = () => setShowGuide(true);
+  const openGuide = (tab: string) => (e: React.MouseEvent) => {
+    e.preventDefault();
+    setGuideTab(tab);
+  };
   const shareWorkspace = async () => {
     const shareData = { title: 'QLineage SQL Lineage Visualizer', text: 'Map SQL, CTE, dbt, join, and column dependencies with QLineage.', url: window.location.href };
     try {
@@ -1055,7 +1263,7 @@ export default function Home() {
       setTimeout(() => setNotice(''), 2400);
     }
   };
-  const visualize = useCallback(() => { const errors = validateSql(sql); setValidationErrors(errors); if (errors.length) { setNotice('Fix the SQL errors before visualizing'); return; } setParsedSql(sql); setSelected('FINAL OUTPUT'); setShowInspector(true); setNotice('Lineage rebuilt'); }, [sql]);
+  const visualize = useCallback(() => { const errors = validateSql(sql); setValidationErrors(errors); if (errors.length) { setNotice('Fix the SQL errors before visualizing'); return; } setParsedSql(sql); setSelected('FINAL OUTPUT'); if (window.matchMedia('(max-width: 860px)').matches) setShowEditor(false); setShowInspector(true); setNotice('Lineage rebuilt'); }, [sql]);
   useEffect(() => {
   const handleShortcut = (event: KeyboardEvent) => {
     if (event.isComposing || (!event.metaKey && !event.ctrlKey) || event.key !== 'Enter') return;
@@ -1069,15 +1277,15 @@ export default function Home() {
   const upload = async (event: ChangeEvent<HTMLInputElement>) => { const file = event.target.files?.[0]; if (!file) return; const text = await file.text(); setSql(text); const errors = validateSql(text); setValidationErrors(errors); if (!errors.length) { setParsedSql(text); setSelected('FINAL OUTPUT'); setShowInspector(true); } setNotice(errors.length ? `${file.name}: SQL needs attention` : `${file.name} loaded`); setTimeout(() => setNotice(''), 2400); };
   const resizeSidebar = (event: ReactMouseEvent<HTMLDivElement>) => { if (!resizing) return; if (resizing === 'left') setLeftWidth(Math.max(260, Math.min(620, event.clientX))); else setRightWidth(Math.max(260, Math.min(520, window.innerWidth - event.clientX))); };
   return <main id="workspace" className={`app-shell ${darkMode ? 'theme-dark' : ''}`}>
-    <header className="topbar"><a className="brand" href="#workspace" aria-label="Return to the QLineage workspace"><span className="brand-mark"><i /><i /><i /></span><strong>QLineage</strong></a><nav className="main-nav" aria-label="Product information"><a href="#overview" onClick={openGuide}>Overview</a><a href="#features" onClick={openGuide}>Features</a><a href="#workflow" onClick={openGuide}>How it works</a></nav><div className="header-actions"><label className="search"><span>⌕</span><input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Find a node…" aria-label="Find a lineage node" /></label><button className="theme-toggle" onClick={shareWorkspace} aria-label="Share QLineage" title="Share QLineage"><span aria-hidden="true">↗</span></button><button className="theme-toggle" onClick={toggleDarkMode} aria-label={darkMode ? 'Use light mode' : 'Use dark mode'} title={darkMode ? 'Light mode' : 'Dark mode'} aria-pressed={darkMode}><span aria-hidden="true">{darkMode ? '☀' : '☾'}</span></button></div></header>
-    <div className={`workspace ${showEditor ? '' : 'editor-hidden'} ${showInspector ? '' : 'inspector-hidden'} ${resizing ? 'is-resizing' : ''}`} style={{ gridTemplateColumns: `${showEditor ? leftWidth : 0}px minmax(500px, 1fr) ${showInspector ? rightWidth : 0}px` }} onMouseMove={resizeSidebar} onMouseUp={() => setResizing(null)} onMouseLeave={() => setResizing(null)}>
-      <aside className="editor-panel"><div className="panel-head"><div><span className="eyebrow">QUERY INPUT</span><h1>SQL Lineage Workspace</h1></div><button className="sidebar-icon-button" onClick={() => setShowEditor(false)} aria-label="Hide SQL editor" title="Hide SQL editor"><span aria-hidden="true">⇤</span></button></div><div className="code-wrap"><CodeMirror value={sql} width="100%" height="100%" extensions={editorExtensions} basicSetup={{ lineNumbers: true, highlightActiveLine: true, bracketMatching: true, closeBrackets: true, autocompletion: true, foldGutter: true }} onChange={(value) => { setSql(value); if (validationErrors.length) setValidationErrors([]); }} aria-label="SQL editor" /></div>{validationErrors.length > 0 && <div className="validation-errors" role="alert"><strong>Invalid SQL</strong>{validationErrors.map((error) => <p key={error}>• {error}</p>)}</div>}<div className="editor-footer"><label className="upload-button">Import Query<input type="file" accept=".sql" onChange={upload} /></label><button className={`run-button ${validationErrors.length ? 'has-errors' : ''}`} onClick={visualize} title="Visualize (Cmd/Ctrl + Enter)" aria-keyshortcuts="Meta+Enter Control+Enter">Visualize</button></div></aside>
+    <header className="topbar"><a className="brand" href="#workspace" aria-label="Return to the QLineage workspace"><span className="brand-mark"><i /><i /><i /></span><strong>QLineage</strong></a><nav className="main-nav" aria-label="Product information"><a href="#overview" onClick={openGuide('overview')}>Overview</a><a href="#features" onClick={openGuide('features')}>Features</a><a href="#workflow" onClick={openGuide('workflow')}>How it works</a></nav><div className="header-actions"><label className="search"><span>⌕</span><input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Find a node…" aria-label="Find a lineage node" /></label><button className="theme-toggle" onClick={shareWorkspace} aria-label="Share QLineage" title="Share QLineage"><span aria-hidden="true">↗</span></button><button className="theme-toggle" onClick={toggleDarkMode} aria-label={darkMode ? 'Use light mode' : 'Use dark mode'} title={darkMode ? 'Light mode' : 'Dark mode'} aria-pressed={darkMode}><span aria-hidden="true">{darkMode ? '☀' : '☾'}</span></button></div></header>
+    <div className={`workspace ${showEditor ? '' : 'editor-hidden'} ${showInspector ? '' : 'inspector-hidden'} ${resizing ? 'is-resizing' : ''}`} style={{ gridTemplateColumns: `${showEditor ? leftWidth : 0}px minmax(0, 1fr) ${showInspector ? rightWidth : 0}px` }} onMouseMove={resizeSidebar} onMouseUp={() => setResizing(null)} onMouseLeave={() => setResizing(null)}>
+      <aside className="editor-panel"><div className="panel-head"><div><span className="eyebrow">QUERY INPUT</span><h1>SQL Lineage Workspace</h1></div><button className="sidebar-icon-button" onClick={() => setShowEditor(false)} aria-label="Hide SQL editor" title="Hide SQL editor"><span aria-hidden="true">⇤</span></button></div><div className="code-wrap"><CodeMirror value={sql} width="100%" height="100%" extensions={editorExtensions} basicSetup={{ lineNumbers: true, highlightActiveLine: true, bracketMatching: true, closeBrackets: true, autocompletion: true, foldGutter: true }} onChange={(value) => { setSql(value); if (validationErrors.length) setValidationErrors([]); }} /></div>{validationErrors.length > 0 && <div className="validation-errors" role="alert"><strong>Invalid SQL</strong>{validationErrors.map((error) => <p key={error}>• {error}</p>)}</div>}<div className="editor-footer"><label className="upload-button">Import Query<input type="file" accept=".sql" onChange={upload} /></label><button className={`run-button ${validationErrors.length ? 'has-errors' : ''}`} onClick={visualize} title="Visualize (Cmd/Ctrl + Enter)" aria-keyshortcuts="Meta+Enter Control+Enter">Visualize</button></div></aside>
       {showEditor && <div className="sidebar-resizer left" style={{ left: leftWidth - 3 }} onMouseDown={() => setResizing('left')} role="separator" aria-label="Resize SQL editor" />}
-      {!showEditor && <button className="open-editor sidebar-edge-icon" onClick={() => setShowEditor(true)} aria-label="Show SQL editor" title="Show SQL editor"><span aria-hidden="true">⇥</span></button>}
-      <Canvas result={result} selected={selectedNode?.id || ''} onSelect={setSelected} query={query} />
+      {!showEditor && <button className="open-editor sidebar-edge-icon" onClick={() => { setShowEditor(true); if (window.matchMedia('(max-width: 860px)').matches) setShowInspector(false); }} aria-label="Show SQL editor" title="Show SQL editor"><span aria-hidden="true">⇥</span></button>}
+      <Canvas result={result} selected={selectedNode?.id || ''} onSelect={handleSelectNode} query={query} />
       {showInspector && <div className="sidebar-resizer right" style={{ right: rightWidth - 3 }} onMouseDown={() => setResizing('right')} role="separator" aria-label="Resize inspector" />}
-      {!showInspector && <button className="open-inspector sidebar-edge-icon" onClick={() => setShowInspector(true)} aria-label="Show inspector" title="Show inspector"><span aria-hidden="true">⇤</span></button>}
-      {showInspector && <aside className="inspector-panel"><div className="inspector-head"><div><span className={`type-chip ${selectedNode?.kind}`}>{selectedNode ? kindLabel[selectedNode.kind] : 'NODE'}</span><h2>{breakableIdentifier(selectedNode?.label || 'No node')}</h2></div><div className="inspector-actions"><button className="sidebar-icon-button" onClick={() => setShowInspector(false)} aria-label="Hide inspector" title="Hide inspector"><span aria-hidden="true">⇥</span></button></div></div>{selectedNode && <><div className="health-card"><span className="health-icon">✓</span><div><strong>Parsed successfully</strong><small>No circular dependencies found</small></div></div><SelectedOutputColumns node={selectedNode} /><section className="inspect-section"><div className="section-title"><h3>OVERVIEW</h3></div><dl><div><dt>Type</dt><dd>{kindLabel[selectedNode.kind]}</dd></div><div><dt>Columns</dt><dd>{selectedNode.columns || '—'}</dd></div><div><dt>Upstream</dt><dd>{incoming.length}</dd></div><div><dt>Downstream</dt><dd>{outgoing.length}</dd></div></dl></section><UpstreamDependencies edges={incoming} nodes={result.nodes} onSelect={setSelected} />{incoming.some((edge) => edge.condition) && <section className="inspect-section join-section"><div className="section-title"><h3>JOIN CONDITIONS</h3><span>{incoming.filter((edge) => edge.condition).length}</span></div>{incoming.filter((edge) => edge.condition).slice(0, 3).map((edge) => <div className="join-code" key={edge.id}><span>{edge.kind} join</span>{edge.joinColumns?.length ? <div className="join-columns">{edge.joinColumns.map((column) => <b key={column}>⋈ {column}</b>)}</div> : null}<code>{edge.condition}</code></div>)}</section>}{selectedNode.sql && <section className="inspect-section sql-preview"><div className="section-title"><h3>SQL PREVIEW</h3><button onClick={() => navigator.clipboard?.writeText(selectedNode.sql)}>Copy</button></div><pre tabIndex={0}>{selectedNode.sql}</pre></section>}</>}<footer className="inspector-footer"><span><i />{result.cteCount} CTEs</span><span><i />{result.joinCount} joins</span><span><i />{result.nodes.filter((n) => n.kind === 'source' || n.kind === 'model').length} sources</span></footer></aside>}
-    </div><ProductGuide open={showGuide} onClose={() => setShowGuide(false)} />{notice && <div className="toast"><span>✓</span>{notice}</div>}
+      {!showInspector && <button className="open-inspector sidebar-edge-icon" onClick={() => { setShowInspector(true); if (window.matchMedia('(max-width: 860px)').matches) setShowEditor(false); }} aria-label="Show inspector" title="Show inspector"><span aria-hidden="true">⇤</span></button>}
+      {showInspector && <aside className="inspector-panel"><div className="inspector-head"><div><span className={`type-chip ${selectedNode?.kind}`}>{selectedNode ? kindLabel[selectedNode.kind] : 'NODE'}</span><h2>{breakableIdentifier(selectedNode?.label || 'No node')}</h2></div><div className="inspector-actions"><button className="sidebar-icon-button" onClick={() => setShowInspector(false)} aria-label="Hide inspector" title="Hide inspector"><span aria-hidden="true">⇥</span></button></div></div>{selectedNode && <><div className="health-card"><span className="health-icon">✓</span><div><strong>Parsed successfully</strong><small>No circular dependencies found</small></div></div><SelectedOutputColumns node={selectedNode} /><section className="inspect-section"><div className="section-title"><h3>OVERVIEW</h3></div><dl><div><dt>Type</dt><dd>{kindLabel[selectedNode.kind]}</dd></div><div><dt>Columns</dt><dd>{selectedNode.columns || '—'}</dd></div><div><dt>Upstream</dt><dd>{incoming.length}</dd></div><div><dt>Downstream</dt><dd>{outgoing.length}</dd></div></dl></section><UpstreamDependencies edges={incoming} nodes={result.nodes} onSelect={handleSelectNode} />{incoming.some((edge) => edge.condition) && <section className="inspect-section join-section"><div className="section-title"><h3>JOIN CONDITIONS</h3><span>{incoming.filter((edge) => edge.condition).length}</span></div>{incoming.filter((edge) => edge.condition).slice(0, 3).map((edge) => <div className="join-code" key={edge.id}><span>{edge.kind} join</span>{edge.joinColumns?.length ? <div className="join-columns">{edge.joinColumns.map((column) => <b key={column}>⋈ {column}</b>)}</div> : null}<code>{edge.condition}</code></div>)}</section>}{selectedNode.sql && <section className="inspect-section sql-preview"><div className="section-title"><h3>SQL PREVIEW</h3><button onClick={() => navigator.clipboard?.writeText(selectedNode.sql)}>Copy</button></div><pre tabIndex={0}>{selectedNode.sql}</pre></section>}</>}<footer className="inspector-footer"><span><i />{result.cteCount} CTEs</span><span><i />{result.joinCount} joins</span><span><i />{result.nodes.filter((n) => n.kind === 'source' || n.kind === 'model').length} sources</span></footer></aside>}
+    </div><ProductGuide activeSection={guideTab} onClose={() => setGuideTab(null)} />{notice && <div className="toast"><span>✓</span>{notice}</div>}
   </main>;
 }

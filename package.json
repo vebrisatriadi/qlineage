@@ -1,5 +1,5 @@
 {
-  "name": "sites-project",
+  "name": "qlineage",
   "version": "0.1.0",
   "private": true,
   "engines": {
@@ -42,5 +42,6 @@
     "vite": "8.0.13",
     "wrangler": "4.92.0"
   },
-  "type": "module"
+  "type": "module",
+  "deploy": "npm run build && wrangler deploy --config dist/server/wrangler.json"
 }
