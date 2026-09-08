@@ -850,8 +850,9 @@ const Canvas = memo(function Canvas({ result, selected, onSelect, multiSelected,
   const [showExportMenu, setShowExportMenu] = useState(false);
   const [hoveredEdge, setHoveredEdge] = useState<string | null>(null);
   const [nodePositions, setNodePositions] = useState<Record<string, { x: number; y: number }>>({});
-  const drag = useRef<{ x: number; y: number; ox: number; oy: number } | null>(null);
+  const drag = useRef<{ x: number; y: number; ox: number; oy: number; moved: boolean } | null>(null);
   const nodeDrag = useRef<{ id: string; x: number; y: number; pointerX: number; pointerY: number } | null>(null);
+  const justDraggedNode = useRef(false);
   const viewportRef = useRef(viewport);
   const viewportFrame = useRef<number | null>(null);
   const nodeFrame = useRef<number | null>(null);
@@ -887,6 +888,7 @@ const Canvas = memo(function Canvas({ result, selected, onSelect, multiSelected,
     if (nodeFrame.current !== null) cancelAnimationFrame(nodeFrame.current);
   }, []);
   const startDrag = (event: ReactMouseEvent<HTMLDivElement>) => {
+    justDraggedNode.current = false;
     if ((event.target as HTMLElement).closest('.flow-node,button')) return;
     if (event.metaKey || event.ctrlKey) {
       const rect = event.currentTarget.getBoundingClientRect();
@@ -896,17 +898,16 @@ const Canvas = memo(function Canvas({ result, selected, onSelect, multiSelected,
       setMarquee(marqueeRef.current);
       if (selected) {
         onSelect('');
-        setMultiSelected(new Set()); // Drop single selection from group when starting marquee
+        setMultiSelected(new Set());
       }
     } else {
-      drag.current = { x: event.clientX, y: event.clientY, ox: viewportRef.current.offset.x, oy: viewportRef.current.offset.y };
-      setMultiSelected(new Set());
-      if (selected) onSelect('');
+      drag.current = { x: event.clientX, y: event.clientY, ox: viewportRef.current.offset.x, oy: viewportRef.current.offset.y, moved: false };
     }
   };
   const startNodeDrag = (event: ReactMouseEvent<HTMLButtonElement>, node: FlowNode) => {
     event.preventDefault(); event.stopPropagation();
     nodeDrag.current = { id: node.id, x: node.x, y: node.y, pointerX: event.clientX, pointerY: event.clientY };
+    justDraggedNode.current = false;
     if (multiSelected.has(node.id) && multiSelected.size > 1) {
       const origins = new Map<string, { x: number; y: number }>();
       positionedNodes.forEach((n) => { if (multiSelected.has(n.id)) origins.set(n.id, { x: n.x, y: n.y }); });
@@ -914,10 +915,13 @@ const Canvas = memo(function Canvas({ result, selected, onSelect, multiSelected,
       if (selected) onSelect('');
     } else {
       groupDragOrigins.current = null;
+      if (!multiSelected.has(node.id)) {
+        setMultiSelected(new Set([node.id]));
+        onSelect(node.id);
+      }
     }
   };
   const moveDrag = (event: ReactMouseEvent<HTMLDivElement>) => {
-    // Marquee selection active
     if (marqueeRef.current) {
       const rect = event.currentTarget.getBoundingClientRect();
       const gx = (event.clientX - rect.left - viewportRef.current.offset.x) / viewportRef.current.zoom;
@@ -926,13 +930,14 @@ const Canvas = memo(function Canvas({ result, selected, onSelect, multiSelected,
       setMarquee({ ...marqueeRef.current });
       return;
     }
-    // Node drag (group or single)
     if (nodeDrag.current) {
       const active = nodeDrag.current, zoom = viewportRef.current.zoom;
       const dx = (event.clientX - active.pointerX) / zoom;
       const dy = (event.clientY - active.pointerY) / zoom;
+      if (!justDraggedNode.current && Math.hypot(event.clientX - active.pointerX, event.clientY - active.pointerY) > 3) {
+        justDraggedNode.current = true;
+      }
       if (groupDragOrigins.current) {
-        // Group drag: move all multi-selected nodes
         const updates: Record<string, { x: number; y: number }> = {};
         groupDragOrigins.current.forEach((origin, id) => {
           updates[id] = { x: Math.max(12, origin.x + dx), y: Math.max(12, origin.y + dy) };
@@ -944,7 +949,6 @@ const Canvas = memo(function Canvas({ result, selected, onSelect, multiSelected,
           if (next) setNodePositions((positions) => ({ ...positions, ...next }));
         });
       } else {
-        // Single node drag
         pendingNodeMove.current = { id: active.id, x: Math.max(12, active.x + dx), y: Math.max(12, active.y + dy) };
         if (nodeFrame.current === null) nodeFrame.current = requestAnimationFrame(() => {
           nodeFrame.current = null;
@@ -954,8 +958,12 @@ const Canvas = memo(function Canvas({ result, selected, onSelect, multiSelected,
       }
       return;
     }
-    // Canvas pan
-    if (drag.current) scheduleViewport({ ...viewportRef.current, offset: { x: drag.current.ox + event.clientX - drag.current.x, y: drag.current.oy + event.clientY - drag.current.y } });
+    if (drag.current) {
+      if (!drag.current.moved && Math.hypot(event.clientX - drag.current.x, event.clientY - drag.current.y) > 3) {
+        drag.current.moved = true;
+      }
+      scheduleViewport({ ...viewportRef.current, offset: { x: drag.current.ox + event.clientX - drag.current.x, y: drag.current.oy + event.clientY - drag.current.y } });
+    }
   };
   const zoomWithWheel = (event: ReactWheelEvent<HTMLDivElement>) => {
     event.preventDefault();
@@ -967,8 +975,19 @@ const Canvas = memo(function Canvas({ result, selected, onSelect, multiSelected,
     scheduleViewport({ zoom: nextZoom, offset: { x: pointerX - graphX * nextZoom, y: pointerY - graphY * nextZoom } });
   };
   const endDrag = () => {
-    drag.current = null;
-    nodeDrag.current = null;
+    if (drag.current) {
+      if (!drag.current.moved) {
+        setMultiSelected(new Set());
+        if (selected) onSelect('');
+      }
+      drag.current = null;
+    }
+    if (nodeDrag.current) {
+      if (justDraggedNode.current) {
+        setTimeout(() => { justDraggedNode.current = false; }, 100);
+      }
+      nodeDrag.current = null;
+    }
     groupDragOrigins.current = null;
     pendingGroupMove.current = null;
     if (marqueeRef.current) {
@@ -990,7 +1009,7 @@ const Canvas = memo(function Canvas({ result, selected, onSelect, multiSelected,
   };
   return <section className="canvas-shell">
     <div className="canvas-toolbar"><div className="export-actions"><button className="export-button" onClick={() => setShowExportMenu((open) => !open)} aria-expanded={showExportMenu}>Export <b aria-hidden="true">⌄</b></button>{showExportMenu && <div className="export-menu" role="menu"><button role="menuitem" onClick={() => { setShowExportMenu(false); void exportLineage(positionedNodes, result.edges, maxX, maxY, 'svg'); }}>SVG</button><button role="menuitem" onClick={() => { setShowExportMenu(false); void exportLineage(positionedNodes, result.edges, maxX, maxY, 'png'); }}>PNG</button><button role="menuitem" onClick={() => { setShowExportMenu(false); void exportLineage(positionedNodes, result.edges, maxX, maxY, 'jpg'); }}>JPG</button></div>}</div></div>
-    <div className="canvas" onWheel={zoomWithWheel} onMouseDown={startDrag} onMouseMove={moveDrag} onMouseUp={endDrag} onMouseLeave={endDrag} onTouchStart={(event) => { const touch = event.touches[0]; if (touch && !(event.target as HTMLElement).closest('.flow-node,button')) { drag.current = { x: touch.clientX, y: touch.clientY, ox: viewportRef.current.offset.x, oy: viewportRef.current.offset.y }; setMultiSelected(new Set()); if (selected) onSelect(''); } }} onTouchMove={(event) => { const touch = event.touches[0]; if (touch && drag.current) scheduleViewport({ ...viewportRef.current, offset: { x: drag.current.ox + touch.clientX - drag.current.x, y: drag.current.oy + touch.clientY - drag.current.y } }); }} onTouchEnd={endDrag}>
+    <div className="canvas" onWheel={zoomWithWheel} onMouseDown={startDrag} onMouseMove={moveDrag} onMouseUp={endDrag} onMouseLeave={endDrag} onTouchStart={(event) => { const touch = event.touches[0]; if (touch && !(event.target as HTMLElement).closest('.flow-node,button')) { drag.current = { x: touch.clientX, y: touch.clientY, ox: viewportRef.current.offset.x, oy: viewportRef.current.offset.y, moved: false }; } }} onTouchMove={(event) => { const touch = event.touches[0]; if (touch && drag.current) { if (!drag.current.moved && Math.hypot(touch.clientX - drag.current.x, touch.clientY - drag.current.y) > 3) drag.current.moved = true; scheduleViewport({ ...viewportRef.current, offset: { x: drag.current.ox + touch.clientX - drag.current.x, y: drag.current.oy + touch.clientY - drag.current.y } }); } }} onTouchEnd={endDrag}>
       <div className="canvas-grid" />
       {showLegend && <aside className="legend-popover">
         <div className="legend-popover-head"><strong>Graph legend</strong><button onClick={() => setShowLegend(false)} aria-label="Close legend">×</button></div>
@@ -1002,7 +1021,7 @@ const Canvas = memo(function Canvas({ result, selected, onSelect, multiSelected,
           {result.edges.map((edge) => { const from = map.get(edge.from), to = map.get(edge.to); if (!from || !to) return null; const x1 = from.x + 226, y1 = from.y + 54, x2 = to.x, y2 = to.y + 54, bend = Math.max(60, (x2 - x1) * .5), isActive = selected === edge.from || selected === edge.to || hoveredEdge === edge.id || multiSelected.has(edge.from) || multiSelected.has(edge.to); return <path key={edge.id} onMouseEnter={() => setHoveredEdge(edge.id)} onMouseLeave={() => setHoveredEdge((current) => current === edge.id ? null : current)} className={`edge edge-${edge.kind} ${isActive ? 'is-active' : ''} ${matches(edge.from) && matches(edge.to) ? '' : 'edge-muted'}`} d={`M ${x1} ${y1} C ${x1 + bend} ${y1}, ${x2 - bend} ${y2}, ${x2} ${y2}`} markerEnd="url(#arrow)" />; })}
         </svg>
         {marquee && <div className="marquee-selection" style={{ left: Math.min(marquee.x1, marquee.x2), top: Math.min(marquee.y1, marquee.y2), width: Math.abs(marquee.x2 - marquee.x1), height: Math.abs(marquee.y2 - marquee.y1) }} />}
-        {positionedNodes.map((node) => { const incoming = incomingByNode.get(node.id) || [], joinCount = incoming.reduce((count, edge) => count + Number(!['from', 'filter'].includes(edge.kind)), 0), columnHint = node.columns ? `${node.columns} columns` : node.kind === 'source' ? 'Source relation' : node.kind === 'subquery' ? 'Nested SELECT' : 'Referenced model'; return <button key={node.id} className={`flow-node kind-${node.kind} ${selected === node.id ? 'is-selected' : ''} ${multiSelected.has(node.id) ? 'is-multi-selected' : ''} ${matches(node.id) ? '' : 'is-muted'}`} style={{ left: node.x, top: node.y }} onMouseDown={(event) => startNodeDrag(event, node)} onClick={(event) => { if (event.metaKey || event.ctrlKey) { if (selected) onSelect(''); setMultiSelected((prev) => { const next = new Set(prev); if (next.has(node.id)) next.delete(node.id); else next.add(node.id); return next; }); } else { setMultiSelected(new Set([node.id])); onSelect(node.id); } }}><span className="node-top"><i className={`node-icon ${node.kind}`}>{node.kind === 'output' ? '✓' : node.kind === 'cte' ? 'C' : node.kind === 'subquery' ? 'S' : '▦'}</i><span>{kindLabel[node.kind]}</span></span><strong title={node.label}>{node.label}</strong><span className="node-meta">{columnHint}{joinCount > 0 && <em>{joinCount} joins</em>}</span>{node.joinFields.length > 0 && <span className="node-join-fields" title={node.joinFields.join(' · ')}>⋈ {node.joinFields.slice(0, 2).join(' · ')}{node.joinFields.length > 2 ? ` +${node.joinFields.length - 2}` : ''}</span>}<i className="port port-in" /><i className="port port-out" /></button>; })}
+        {positionedNodes.map((node) => { const incoming = incomingByNode.get(node.id) || [], joinCount = incoming.reduce((count, edge) => count + Number(!['from', 'filter'].includes(edge.kind)), 0), columnHint = node.columns ? `${node.columns} columns` : node.kind === 'source' ? 'Source relation' : node.kind === 'subquery' ? 'Nested SELECT' : 'Referenced model'; return <button key={node.id} className={`flow-node kind-${node.kind} ${selected === node.id ? 'is-selected' : ''} ${multiSelected.has(node.id) ? 'is-multi-selected' : ''} ${matches(node.id) ? '' : 'is-muted'}`} style={{ left: node.x, top: node.y }} onMouseDown={(event) => startNodeDrag(event, node)} onClick={(event) => { if (justDraggedNode.current) { justDraggedNode.current = false; return; } if (event.metaKey || event.ctrlKey) { if (selected) onSelect(''); setMultiSelected((prev) => { const next = new Set(prev); if (next.has(node.id)) next.delete(node.id); else next.add(node.id); return next; }); } else { setMultiSelected(new Set([node.id])); onSelect(node.id); } }}><span className="node-top"><i className={`node-icon ${node.kind}`}>{node.kind === 'output' ? '✓' : node.kind === 'cte' ? 'C' : node.kind === 'subquery' ? 'S' : '▦'}</i><span>{kindLabel[node.kind]}</span></span><strong title={node.label}>{node.label}</strong><span className="node-meta">{columnHint}{joinCount > 0 && <em>{joinCount} joins</em>}</span>{node.joinFields.length > 0 && <span className="node-join-fields" title={node.joinFields.join(' · ')}>⋈ {node.joinFields.slice(0, 2).join(' · ')}{node.joinFields.length > 2 ? ` +${node.joinFields.length - 2}` : ''}</span>}<i className="port port-in" /><i className="port port-out" /></button>; })}
       </div>
       <div className="zoom-controls"><button onClick={() => scheduleViewport({ ...viewportRef.current, zoom: Math.min(1.3, viewportRef.current.zoom + .1) })} aria-label="Zoom in">+</button><span>{Math.round(viewport.zoom * 100)}%</span><button onClick={() => scheduleViewport({ ...viewportRef.current, zoom: Math.max(.45, viewportRef.current.zoom - .1) })} aria-label="Zoom out">−</button><button onClick={() => scheduleViewport({ zoom: defaultZoom, offset: { x: 18, y: 6 } })} aria-label="Reset view">⌖</button></div>
       <button className={`legend-corner-button ${showLegend ? 'active' : ''}`} onClick={() => setShowLegend((open) => !open)} aria-expanded={showLegend} aria-label="Toggle graph legend">Legend <span>{showLegend ? '×' : '?'}</span></button>
