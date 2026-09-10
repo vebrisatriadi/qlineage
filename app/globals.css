@@ -61,7 +61,11 @@
 @media(max-width:700px){.guide-backdrop{inset:0}.product-guide{top:0;width:100vw;max-width:none;border-left:0}.guide-header{padding:22px 24px 18px}.guide-header h2{max-width:390px;font-size:24px;line-height:1.18}.guide-nav{padding:12px 24px}.guide-nav a{min-height:40px;padding:8px 14px}.guide-content{padding:2px 24px 34px}.guide-content section{padding:19px 0}.guide-content p{font-size:12px;line-height:1.7}}
 
 /* Keep the line-number gutter visually separate from SQL text. */
-.canvas-toolbar{justify-content:flex-end}
+.canvas-toolbar{justify-content:space-between}
+.canvas-history-actions{display:flex;align-items:center;gap:6px}
+.history-button{height:29px;display:inline-flex;align-items:center;gap:5px;border:1px solid #cfd9d2;border-radius:6px;background:#fff;padding:0 9px;color:#385844;font-size:10px;font-weight:700;cursor:pointer;box-shadow:0 1px 2px rgba(31,48,38,.04);transition:opacity .15s,border-color .15s,background .15s}
+.history-button:hover:not(:disabled){border-color:#8eaa99;background:#f2f7f3}
+.history-button:disabled{opacity:.35;cursor:not-allowed;border-color:#dfe5e1;color:#8d9891;box-shadow:none}
 .code-wrap .cm-content{padding:13px 12px 80px 18px!important}
 .code-wrap .cm-gutters{padding-top:0!important;overflow:visible!important}
 .code-wrap .cm-line,.code-wrap .cm-lineNumbers .cm-gutterElement{line-height:21px!important}
@@ -84,9 +88,10 @@
 .theme-dark{--ink:#e4ece6;--muted:#95a49a;--line:#2d3932;--paper:#101612;--panel:#172019;--green:#70a184;--green-deep:#315d45;--mint:#22362a;--amber:#c68b4d;--blue:#6d91b3;background:var(--paper);color:var(--ink)}
 .theme-dark .topbar{background:rgba(20,28,23,.97);border-color:var(--line)}
 .theme-dark .brand em{color:#b8d7c3;background:#21362a;border-color:#385342}
-.theme-dark .search,.theme-dark .theme-toggle,.theme-dark .export-button,.theme-dark .sidebar-icon-button,.theme-dark .open-editor,.theme-dark .open-inspector{background:#19231c;border-color:#344139;color:#b8c5bc}
+.theme-dark .search,.theme-dark .theme-toggle,.theme-dark .export-button,.theme-dark .history-button,.theme-dark .sidebar-icon-button,.theme-dark .open-editor,.theme-dark .open-inspector{background:#19231c;border-color:#344139;color:#b8c5bc}
 .theme-dark .search input{color:#e4ece6}.theme-dark .search input::placeholder{color:#78877d}
-.theme-dark .theme-toggle:hover,.theme-dark .export-button:hover,.theme-dark .sidebar-icon-button:hover{background:#223027;border-color:#506358;color:#e6eee8}
+.theme-dark .theme-toggle:hover,.theme-dark .export-button:hover,.theme-dark .history-button:hover:not(:disabled),.theme-dark .sidebar-icon-button:hover{background:#223027;border-color:#506358;color:#e6eee8}
+.theme-dark .history-button:disabled{border-color:#28342c;color:#55635a}
 .theme-dark .editor-panel,.theme-dark .editor-footer,.theme-dark .inspector-panel{background:#151d18;border-color:var(--line)}
 .theme-dark .panel-head,.theme-dark .inspector-head,.theme-dark .inspect-section,.theme-dark .editor-footer{border-color:#29362e}
 .theme-dark .code-wrap,.theme-dark .code-wrap .cm-editor,.theme-dark .code-wrap .cm-scroller,.theme-dark .code-wrap .cm-content{background:#111813!important;color:#cad6ce!important}
@@ -187,7 +192,7 @@
   .zoom-controls button{width:38px;height:38px}
   .zoom-controls span{min-width:44px;font-size:9px}
   .legend-popover{right:10px;bottom:52px;width:min(276px,calc(100vw - 20px))}
-  .export-button{height:36px;padding:0 12px;font-size:11px}
+  .export-button,.history-button{height:36px;padding:0 12px;font-size:11px}
   .canvas-toolbar{height:48px;flex-basis:48px;padding:0 12px}
   .flow-node{width:200px;height:100px;padding:10px 11px}.flow-node>strong{font-size:12px}
   .port{top:46px}
@@ -206,7 +211,7 @@
   .workspace:not(.inspector-hidden) .inspector-panel{height:78dvh;border-radius:14px 14px 0 0}
   .panel-head{height:56px;padding:16px 12px 8px 14px}.panel-head h1{font-size:15px}
   .canvas-toolbar{height:44px;flex-basis:44px;padding:0 10px}
-  .export-button{height:34px;padding:0 10px;font-size:10px}
+  .export-button,.history-button{height:34px;padding:0 9px;font-size:10px}
   .zoom-controls{height:36px;border-radius:8px}
   .zoom-controls button{width:36px;height:36px}.zoom-controls span{min-width:40px}
   .inspector-head{padding:16px 14px 10px}.inspector-head h2{font-size:14px}

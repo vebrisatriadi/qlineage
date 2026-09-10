@@ -735,9 +735,14 @@ function parseSql(sql: string): ParseResult {
     ...ctes.map((cte) => { const fields = selectFields(cte.body); return { id: cte.name, label: cte.name, kind: 'cte' as NodeKind, sql: cte.body, columns: fields.length, fields, joinFields: [] as string[] }; }),
     (() => { const fields = selectFields(finalSql); return { id: 'FINAL OUTPUT', label: 'FINAL OUTPUT', kind: 'output' as NodeKind, sql: finalSql, columns: fields.length, fields, joinFields: [] as string[] }; })(),
   ];
+  const nonOutputNodes = all.filter((node) => node.id !== 'FINAL OUTPUT');
+  const maxPredecessorDepth = nonOutputNodes.reduce((max, node) => Math.max(max, node.kind === 'source' || node.kind === 'model' ? 0 : depthOf(node.id)), 0);
+  const finalOutputCalculated = depthOf('FINAL OUTPUT');
+  const finalOutputDepth = Math.max(finalOutputCalculated, maxPredecessorDepth ? maxPredecessorDepth + 1 : 1);
+
   const layers = new Map<number, typeof all>();
   all.forEach((node) => {
-    const depth = node.kind === 'source' || node.kind === 'model' ? 0 : depthOf(node.id);
+    const depth = node.id === 'FINAL OUTPUT' ? finalOutputDepth : (node.kind === 'source' || node.kind === 'model' ? 0 : depthOf(node.id));
     const layer = layers.get(depth);
     if (layer) layer.push(node);
     else layers.set(depth, [node]);
@@ -775,8 +780,24 @@ function parseSql(sql: string): ParseResult {
       joinFieldsByNode.set(candidate.from, fields);
     });
   });
+  const sortedLayers = [...layers.entries()].sort(([a], [b]) => a - b);
+  const maxNodesInCol = Math.max(...sortedLayers.map(([, layer]) => layer.length), 1);
+  const totalGraphHeight = (maxNodesInCol - 1) * 142;
+
   const nodes: FlowNode[] = [];
-  [...layers.entries()].sort(([a], [b]) => a - b).forEach(([depth, layer]) => layer.forEach((node, index) => nodes.push({ ...node, joinFields: [...(joinFieldsByNode.get(node.id) || [])], row: depth, x: 80 + depth * 292, y: 86 + index * 142 + (depth % 2) * 30 })));
+  sortedLayers.forEach(([, layer], colIndex) => {
+    const colHeight = (layer.length - 1) * 142;
+    const startY = 86 + (totalGraphHeight - colHeight) / 2;
+    layer.forEach((node, index) => {
+      nodes.push({
+        ...node,
+        joinFields: [...(joinFieldsByNode.get(node.id) || [])],
+        row: colIndex,
+        x: 80 + colIndex * 280,
+        y: Math.round(startY + index * 142 + (colIndex % 2) * 16),
+      });
+    });
+  });
   return { nodes, edges, cteCount: ctes.length, joinCount: edges.filter((edge) => !['from', 'filter'].includes(edge.kind)).length };
 }
 
@@ -843,13 +864,29 @@ async function exportLineage(nodes: FlowNode[], edges: FlowEdge[], width: number
   if (blob) downloadBlob(blob, format);
 }
 
-const Canvas = memo(function Canvas({ result, selected, onSelect, multiSelected, setMultiSelected, query }: { result: ParseResult; selected: string; onSelect: (id: string) => void; multiSelected: Set<string>; setMultiSelected: React.Dispatch<React.SetStateAction<Set<string>>>; query: string }) {
+const Canvas = memo(function Canvas({ result, selected, onSelect, multiSelected, setMultiSelected, visualizeCount, query }: { result: ParseResult; selected: string; onSelect: (id: string) => void; multiSelected: Set<string>; setMultiSelected: React.Dispatch<React.SetStateAction<Set<string>>>; visualizeCount: number; query: string }) {
   const defaultZoom = typeof window !== 'undefined' ? (window.innerWidth <= 480 ? 0.55 : window.innerWidth <= 860 ? 0.65 : window.innerWidth <= 1024 ? 0.72 : 0.78) : 0.78;
   const [viewport, setViewport] = useState({ zoom: defaultZoom, offset: { x: 18, y: 6 } });
   const [showLegend, setShowLegend] = useState(false);
   const [showExportMenu, setShowExportMenu] = useState(false);
   const [hoveredEdge, setHoveredEdge] = useState<string | null>(null);
   const [nodePositions, setNodePositions] = useState<Record<string, { x: number; y: number }>>({});
+  const nodePositionsRef = useRef(nodePositions);
+  useEffect(() => {
+    nodePositionsRef.current = nodePositions;
+  }, [nodePositions]);
+
+  const [undoStack, setUndoStack] = useState<Record<string, { x: number; y: number }>[]>([]);
+  const [redoStack, setRedoStack] = useState<Record<string, { x: number; y: number }>[]>([]);
+  const dragStartPositions = useRef<Record<string, { x: number; y: number }> | null>(null);
+
+  useEffect(() => {
+    setNodePositions({});
+    setUndoStack([]);
+    setRedoStack([]);
+    dragStartPositions.current = null;
+  }, [result, visualizeCount]);
+
   const drag = useRef<{ x: number; y: number; ox: number; oy: number; moved: boolean } | null>(null);
   const nodeDrag = useRef<{ id: string; x: number; y: number; pointerX: number; pointerY: number } | null>(null);
   const justDraggedNode = useRef(false);
@@ -857,6 +894,73 @@ const Canvas = memo(function Canvas({ result, selected, onSelect, multiSelected,
   const viewportFrame = useRef<number | null>(null);
   const nodeFrame = useRef<number | null>(null);
   const pendingNodeMove = useRef<{ id: string; x: number; y: number } | null>(null);
+
+  const handleUndo = useCallback(() => {
+    setUndoStack((prevUndo) => {
+      if (prevUndo.length === 0) return prevUndo;
+      const targetState = prevUndo[prevUndo.length - 1];
+      const nextUndo = prevUndo.slice(0, -1);
+      setRedoStack((prevRedo) => [...prevRedo.slice(-30), { ...nodePositionsRef.current }]);
+      if (nodeFrame.current !== null) {
+        cancelAnimationFrame(nodeFrame.current);
+        nodeFrame.current = null;
+      }
+      pendingNodeMove.current = null;
+      pendingGroupMove.current = null;
+      setNodePositions(targetState);
+      return nextUndo;
+    });
+  }, []);
+
+  const handleRedo = useCallback(() => {
+    setRedoStack((prevRedo) => {
+      if (prevRedo.length === 0) return prevRedo;
+      const targetState = prevRedo[prevRedo.length - 1];
+      const nextRedo = prevRedo.slice(0, -1);
+      setUndoStack((prevUndo) => [...prevUndo.slice(-30), { ...nodePositionsRef.current }]);
+      if (nodeFrame.current !== null) {
+        cancelAnimationFrame(nodeFrame.current);
+        nodeFrame.current = null;
+      }
+      pendingNodeMove.current = null;
+      pendingGroupMove.current = null;
+      setNodePositions(targetState);
+      return nextRedo;
+    });
+  }, []);
+
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing) return;
+      const active = document.activeElement;
+      if (active) {
+        const tag = active.tagName.toLowerCase();
+        if (tag === 'input' || tag === 'textarea' || (active as HTMLElement).isContentEditable || active.closest('.cm-editor')) {
+          return;
+        }
+      }
+      const isCmdOrCtrl = event.metaKey || event.ctrlKey;
+      if (!isCmdOrCtrl) return;
+
+      if (event.key.toLowerCase() === 'z') {
+        if (event.shiftKey) {
+          event.preventDefault();
+          event.stopPropagation();
+          handleRedo();
+        } else {
+          event.preventDefault();
+          event.stopPropagation();
+          handleUndo();
+        }
+      } else if (event.key.toLowerCase() === 'y' && !event.metaKey) {
+        event.preventDefault();
+        event.stopPropagation();
+        handleRedo();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown, true);
+    return () => window.removeEventListener('keydown', handleKeyDown, true);
+  }, [handleUndo, handleRedo]);
   const [marquee, setMarquee] = useState<{ x1: number; y1: number; x2: number; y2: number } | null>(null);
   const marqueeRef = useRef<{ x1: number; y1: number; x2: number; y2: number } | null>(null);
   const groupDragOrigins = useRef<Map<string, { x: number; y: number }> | null>(null);
@@ -908,6 +1012,7 @@ const Canvas = memo(function Canvas({ result, selected, onSelect, multiSelected,
     event.preventDefault(); event.stopPropagation();
     nodeDrag.current = { id: node.id, x: node.x, y: node.y, pointerX: event.clientX, pointerY: event.clientY };
     justDraggedNode.current = false;
+    dragStartPositions.current = { ...nodePositionsRef.current };
     if (multiSelected.has(node.id) && multiSelected.size > 1) {
       const origins = new Map<string, { x: number; y: number }>();
       positionedNodes.forEach((n) => { if (multiSelected.has(n.id)) origins.set(n.id, { x: n.x, y: n.y }); });
@@ -984,7 +1089,15 @@ const Canvas = memo(function Canvas({ result, selected, onSelect, multiSelected,
     }
     if (nodeDrag.current) {
       if (justDraggedNode.current) {
+        if (dragStartPositions.current !== null) {
+          const snapshot = dragStartPositions.current;
+          setUndoStack((prev) => [...prev.slice(-30), snapshot]);
+          setRedoStack([]);
+          dragStartPositions.current = null;
+        }
         setTimeout(() => { justDraggedNode.current = false; }, 100);
+      } else {
+        dragStartPositions.current = null;
       }
       nodeDrag.current = null;
     }
@@ -1008,7 +1121,13 @@ const Canvas = memo(function Canvas({ result, selected, onSelect, multiSelected,
     }
   };
   return <section className="canvas-shell">
-    <div className="canvas-toolbar"><div className="export-actions"><button className="export-button" onClick={() => setShowExportMenu((open) => !open)} aria-expanded={showExportMenu}>Export <b aria-hidden="true">⌄</b></button>{showExportMenu && <div className="export-menu" role="menu"><button role="menuitem" onClick={() => { setShowExportMenu(false); void exportLineage(positionedNodes, result.edges, maxX, maxY, 'svg'); }}>SVG</button><button role="menuitem" onClick={() => { setShowExportMenu(false); void exportLineage(positionedNodes, result.edges, maxX, maxY, 'png'); }}>PNG</button><button role="menuitem" onClick={() => { setShowExportMenu(false); void exportLineage(positionedNodes, result.edges, maxX, maxY, 'jpg'); }}>JPG</button></div>}</div></div>
+    <div className="canvas-toolbar">
+      <div className="canvas-history-actions">
+        <button className="history-button" onClick={handleUndo} disabled={undoStack.length === 0} title="Undo node move (Ctrl+Z / Cmd+Z)" aria-label="Undo node move"><span aria-hidden="true">↺</span> Undo</button>
+        <button className="history-button" onClick={handleRedo} disabled={redoStack.length === 0} title="Redo node move (Ctrl+Y / Cmd+Shift+Z)" aria-label="Redo node move"><span aria-hidden="true">↻</span> Redo</button>
+      </div>
+      <div className="export-actions"><button className="export-button" onClick={() => setShowExportMenu((open) => !open)} aria-expanded={showExportMenu}>Export <b aria-hidden="true">⌄</b></button>{showExportMenu && <div className="export-menu" role="menu"><button role="menuitem" onClick={() => { setShowExportMenu(false); void exportLineage(positionedNodes, result.edges, maxX, maxY, 'svg'); }}>SVG</button><button role="menuitem" onClick={() => { setShowExportMenu(false); void exportLineage(positionedNodes, result.edges, maxX, maxY, 'png'); }}>PNG</button><button role="menuitem" onClick={() => { setShowExportMenu(false); void exportLineage(positionedNodes, result.edges, maxX, maxY, 'jpg'); }}>JPG</button></div>}</div>
+    </div>
     <div className="canvas" onWheel={zoomWithWheel} onMouseDown={startDrag} onMouseMove={moveDrag} onMouseUp={endDrag} onMouseLeave={endDrag} onTouchStart={(event) => { const touch = event.touches[0]; if (touch && !(event.target as HTMLElement).closest('.flow-node,button')) { drag.current = { x: touch.clientX, y: touch.clientY, ox: viewportRef.current.offset.x, oy: viewportRef.current.offset.y, moved: false }; } }} onTouchMove={(event) => { const touch = event.touches[0]; if (touch && drag.current) { if (!drag.current.moved && Math.hypot(touch.clientX - drag.current.x, touch.clientY - drag.current.y) > 3) drag.current.moved = true; scheduleViewport({ ...viewportRef.current, offset: { x: drag.current.ox + touch.clientX - drag.current.x, y: drag.current.oy + touch.clientY - drag.current.y } }); } }} onTouchEnd={endDrag}>
       <div className="canvas-grid" />
       {showLegend && <aside className="legend-popover">
@@ -1023,7 +1142,7 @@ const Canvas = memo(function Canvas({ result, selected, onSelect, multiSelected,
         {marquee && <div className="marquee-selection" style={{ left: Math.min(marquee.x1, marquee.x2), top: Math.min(marquee.y1, marquee.y2), width: Math.abs(marquee.x2 - marquee.x1), height: Math.abs(marquee.y2 - marquee.y1) }} />}
         {positionedNodes.map((node) => { const incoming = incomingByNode.get(node.id) || [], joinCount = incoming.reduce((count, edge) => count + Number(!['from', 'filter'].includes(edge.kind)), 0), columnHint = node.columns ? `${node.columns} columns` : node.kind === 'source' ? 'Source relation' : node.kind === 'subquery' ? 'Nested SELECT' : 'Referenced model'; return <button key={node.id} className={`flow-node kind-${node.kind} ${selected === node.id ? 'is-selected' : ''} ${multiSelected.has(node.id) ? 'is-multi-selected' : ''} ${matches(node.id) ? '' : 'is-muted'}`} style={{ left: node.x, top: node.y }} onMouseDown={(event) => startNodeDrag(event, node)} onClick={(event) => { if (justDraggedNode.current) { justDraggedNode.current = false; return; } if (event.metaKey || event.ctrlKey) { if (selected) onSelect(''); setMultiSelected((prev) => { const next = new Set(prev); if (next.has(node.id)) next.delete(node.id); else next.add(node.id); return next; }); } else { setMultiSelected(new Set([node.id])); onSelect(node.id); } }}><span className="node-top"><i className={`node-icon ${node.kind}`}>{node.kind === 'output' ? '✓' : node.kind === 'cte' ? 'C' : node.kind === 'subquery' ? 'S' : '▦'}</i><span>{kindLabel[node.kind]}</span></span><strong title={node.label}>{node.label}</strong><span className="node-meta">{columnHint}{joinCount > 0 && <em>{joinCount} joins</em>}</span>{node.joinFields.length > 0 && <span className="node-join-fields" title={node.joinFields.join(' · ')}>⋈ {node.joinFields.slice(0, 2).join(' · ')}{node.joinFields.length > 2 ? ` +${node.joinFields.length - 2}` : ''}</span>}<i className="port port-in" /><i className="port port-out" /></button>; })}
       </div>
-      <div className="zoom-controls"><button onClick={() => scheduleViewport({ ...viewportRef.current, zoom: Math.min(1.3, viewportRef.current.zoom + .1) })} aria-label="Zoom in">+</button><span>{Math.round(viewport.zoom * 100)}%</span><button onClick={() => scheduleViewport({ ...viewportRef.current, zoom: Math.max(.45, viewportRef.current.zoom - .1) })} aria-label="Zoom out">−</button><button onClick={() => scheduleViewport({ zoom: defaultZoom, offset: { x: 18, y: 6 } })} aria-label="Reset view">⌖</button></div>
+      <div className="zoom-controls"><button onClick={() => scheduleViewport({ ...viewportRef.current, zoom: Math.min(1.3, viewportRef.current.zoom + .1) })} aria-label="Zoom in">+</button><span>{Math.round(viewport.zoom * 100)}%</span><button onClick={() => scheduleViewport({ ...viewportRef.current, zoom: Math.max(.45, viewportRef.current.zoom - .1) })} aria-label="Zoom out">−</button><button onClick={() => { if (Object.keys(nodePositionsRef.current).length > 0) { setUndoStack((prev) => [...prev.slice(-30), { ...nodePositionsRef.current }]); setRedoStack([]); } setNodePositions({}); scheduleViewport({ zoom: defaultZoom, offset: { x: 18, y: 6 } }); }} aria-label="Reset view">⌖</button></div>
       <button className={`legend-corner-button ${showLegend ? 'active' : ''}`} onClick={() => setShowLegend((open) => !open)} aria-expanded={showLegend} aria-label="Toggle graph legend">Legend <span>{showLegend ? '×' : '?'}</span></button>
     </div>
   </section>;
@@ -1209,6 +1328,7 @@ function ProductGuide({ activeSection, onClose }: { activeSection: string | null
 
 export default function Home() {
   const [sql, setSql] = useState(''), [parsedSql, setParsedSql] = useState(''), [selected, setSelected] = useState('');
+  const [visualizeCount, setVisualizeCount] = useState(0);
   const [multiSelected, setMultiSelected] = useState<Set<string>>(new Set());
   const [query, setQuery] = useState('');
   const [notice, setNotice] = useState('');
@@ -1288,7 +1408,7 @@ export default function Home() {
       setTimeout(() => setNotice(''), 2400);
     }
   };
-  const visualize = useCallback(() => { const errors = validateSql(sql); setValidationErrors(errors); if (errors.length) { setNotice('Fix the SQL errors before visualizing'); return; } setParsedSql(sql); setSelected('FINAL OUTPUT'); if (window.matchMedia('(max-width: 860px)').matches) setShowEditor(false); setShowInspector(true); setNotice('Lineage rebuilt'); }, [sql]);
+  const visualize = useCallback(() => { const errors = validateSql(sql); setValidationErrors(errors); if (errors.length) { setNotice('Fix the SQL errors before visualizing'); return; } setParsedSql(sql); setVisualizeCount((c) => c + 1); setSelected('FINAL OUTPUT'); if (window.matchMedia('(max-width: 860px)').matches) setShowEditor(false); setShowInspector(true); setNotice('Lineage rebuilt'); }, [sql]);
   useEffect(() => {
   const handleShortcut = (event: KeyboardEvent) => {
     if (event.isComposing || (!event.metaKey && !event.ctrlKey) || event.key !== 'Enter') return;
@@ -1299,7 +1419,7 @@ export default function Home() {
     window.addEventListener('keydown', handleShortcut, true);
     return () => window.removeEventListener('keydown', handleShortcut, true);
   }, [visualize]);
-  const upload = async (event: ChangeEvent<HTMLInputElement>) => { const file = event.target.files?.[0]; if (!file) return; const text = await file.text(); setSql(text); const errors = validateSql(text); setValidationErrors(errors); if (!errors.length) { setParsedSql(text); setSelected('FINAL OUTPUT'); setShowInspector(true); } setNotice(errors.length ? `${file.name}: SQL needs attention` : `${file.name} loaded`); setTimeout(() => setNotice(''), 2400); };
+  const upload = async (event: ChangeEvent<HTMLInputElement>) => { const file = event.target.files?.[0]; if (!file) return; const text = await file.text(); setSql(text); const errors = validateSql(text); setValidationErrors(errors); if (!errors.length) { setParsedSql(text); setVisualizeCount((c) => c + 1); setSelected('FINAL OUTPUT'); setShowInspector(true); } setNotice(errors.length ? `${file.name}: SQL needs attention` : `${file.name} loaded`); setTimeout(() => setNotice(''), 2400); };
   const resizeSidebar = (event: ReactMouseEvent<HTMLDivElement>) => { if (!resizing) return; if (resizing === 'left') setLeftWidth(Math.max(260, Math.min(620, event.clientX))); else setRightWidth(Math.max(260, Math.min(520, window.innerWidth - event.clientX))); };
   return <main id="workspace" className={`app-shell ${darkMode ? 'theme-dark' : ''}`}>
     <header className="topbar"><a className="brand" href="#workspace" aria-label="Return to the QLineage workspace"><span className="brand-mark"><i /><i /><i /></span><strong>QLineage</strong></a><nav className="main-nav" aria-label="Product information"><a href="#overview" onClick={openGuide('overview')}>Overview</a><a href="#features" onClick={openGuide('features')}>Features</a><a href="#workflow" onClick={openGuide('workflow')}>How it works</a></nav><div className="header-actions"><label className="search"><span>⌕</span><input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Find a node…" aria-label="Find a lineage node" /></label><button className="theme-toggle" onClick={shareWorkspace} aria-label="Share QLineage" title="Share QLineage"><span aria-hidden="true">↗</span></button><button className="theme-toggle" onClick={toggleDarkMode} aria-label={darkMode ? 'Use light mode' : 'Use dark mode'} title={darkMode ? 'Light mode' : 'Dark mode'} aria-pressed={darkMode}><span aria-hidden="true">{darkMode ? '☀' : '☾'}</span></button></div></header>
@@ -1307,7 +1427,7 @@ export default function Home() {
       <aside className="editor-panel"><div className="panel-head"><div><span className="eyebrow">QUERY INPUT</span><h1>SQL Lineage Workspace</h1></div><button className="sidebar-icon-button" onClick={() => setShowEditor(false)} aria-label="Hide SQL editor" title="Hide SQL editor"><span aria-hidden="true">⇤</span></button></div><div className="code-wrap"><CodeMirror value={sql} width="100%" height="100%" extensions={editorExtensions} basicSetup={{ lineNumbers: true, highlightActiveLine: true, bracketMatching: true, closeBrackets: true, autocompletion: true, foldGutter: true }} onChange={(value) => { setSql(value); if (validationErrors.length) setValidationErrors([]); }} /></div>{validationErrors.length > 0 && <div className="validation-errors" role="alert"><strong>Invalid SQL</strong>{validationErrors.map((error) => <p key={error}>• {error}</p>)}</div>}<div className="editor-footer"><label className="upload-button">Import Query<input type="file" accept=".sql" onChange={upload} /></label><button className={`run-button ${validationErrors.length ? 'has-errors' : ''}`} onClick={visualize} title="Visualize (Cmd/Ctrl + Enter)" aria-keyshortcuts="Meta+Enter Control+Enter">Visualize</button></div></aside>
       {showEditor && <div className="sidebar-resizer left" style={{ left: leftWidth - 3 }} onMouseDown={() => setResizing('left')} role="separator" aria-label="Resize SQL editor" />}
       {!showEditor && <button className="open-editor sidebar-edge-icon" onClick={() => { setShowEditor(true); if (window.matchMedia('(max-width: 860px)').matches) setShowInspector(false); }} aria-label="Show SQL editor" title="Show SQL editor"><span aria-hidden="true">⇥</span></button>}
-      <Canvas result={result} selected={selectedNode?.id || ''} onSelect={handleSelectNode} multiSelected={multiSelected} setMultiSelected={setMultiSelected} query={query} />
+      <Canvas result={result} selected={selectedNode?.id || ''} onSelect={handleSelectNode} multiSelected={multiSelected} setMultiSelected={setMultiSelected} visualizeCount={visualizeCount} query={query} />
       {showInspector && <div className="sidebar-resizer right" style={{ right: rightWidth - 3 }} onMouseDown={() => setResizing('right')} role="separator" aria-label="Resize inspector" />}
       {!showInspector && <button className="open-inspector sidebar-edge-icon" onClick={() => { setShowInspector(true); if (window.matchMedia('(max-width: 860px)').matches) setShowEditor(false); }} aria-label="Show inspector" title="Show inspector"><span aria-hidden="true">⇤</span></button>}
       {showInspector && <aside className="inspector-panel">
