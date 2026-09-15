@@ -8,11 +8,11 @@ import { tags } from '@lezer/highlight';
 import { EditorView } from '@codemirror/view';
 
 type NodeKind = 'source' | 'model' | 'cte' | 'subquery' | 'output';
-type JoinKind = 'from' | 'filter' | 'left' | 'inner' | 'cross' | 'right' | 'full';
+type JoinKind = 'from' | 'filter' | 'left' | 'inner' | 'cross' | 'right' | 'full' | 'recursive';
 type ColumnInfo = { name: string; type: string; inferred: boolean };
-type FlowNode = { id: string; label: string; kind: NodeKind; sql: string; columns: number; fields: ColumnInfo[]; joinFields: string[]; row: number; x: number; y: number };
+type FlowNode = { id: string; label: string; kind: NodeKind; isRecursive: boolean; sql: string; columns: number; fields: ColumnInfo[]; joinFields: string[]; row: number; x: number; y: number };
 type FlowEdge = { id: string; from: string; to: string; kind: JoinKind; condition?: string; joinColumns?: string[]; sourceAlias?: string };
-type ParseResult = { nodes: FlowNode[]; edges: FlowEdge[]; cteCount: number; joinCount: number };
+type ParseResult = { nodes: FlowNode[]; edges: FlowEdge[]; cteCount: number; joinCount: number; recursiveCount: number };
 
 // Parser regression fixture; it is intentionally not loaded into the workspace.
 // eslint-disable-next-line @typescript-eslint/no-unused-vars
@@ -676,7 +676,7 @@ function references(sql: string, subqueries = new Map<string, { label: string; s
 }
 
 function parseSql(sql: string): ParseResult {
-  if (!sql.trim()) return { nodes: [], edges: [], cteCount: 0, joinCount: 0 };
+  if (!sql.trim()) return { nodes: [], edges: [], cteCount: 0, joinCount: 0, recursiveCount: 0 };
   const { ctes, finalSql } = extractCtes(sql);
   const cteNames = new Set(ctes.map((cte) => cte.name.toLowerCase()));
   const rawEdges: Omit<FlowEdge, 'id'>[] = [];
@@ -685,6 +685,7 @@ function parseSql(sql: string): ParseResult {
   const externalFields = new Map<string, ColumnInfo[]>();
   const aliasesByNode = new Map<string, Set<string>>();
   const subqueries = new Map<string, { label: string; sql: string }>();
+  const recursiveCtes = new Set<string>();
   let subquerySequence = 0;
   const collect = (body: string, target: string) => {
     const { masked, definitions } = maskSubqueries(body, () => `__subquery_${subquerySequence++}`);
@@ -700,7 +701,11 @@ function parseSql(sql: string): ParseResult {
       conditions.push({ condition: ref.condition, joinColumns: ref.joinColumns?.length ? ref.joinColumns : joinColumns(ref.condition) });
       joinConditionsByTarget.set(target, conditions);
     }
-    if (ref.name.toLowerCase() === target.toLowerCase()) return;
+    if (ref.name.toLowerCase() === target.toLowerCase()) {
+      recursiveCtes.add(target.toLowerCase());
+      rawEdges.push({ from: ref.name, to: target, kind: 'recursive', condition: ref.condition, sourceAlias: ref.alias || ref.name.split('.').pop() });
+      return;
+    }
     const aliases = aliasesByNode.get(ref.name) || new Set<string>();
     aliases.add(cleanName(ref.alias || ref.name.split('.').pop() || ref.name).toLowerCase());
     aliasesByNode.set(ref.name, aliases);
@@ -715,6 +720,7 @@ function parseSql(sql: string): ParseResult {
   ctes.forEach((cte) => collect(cte.body, cte.name)); collect(finalSql, 'FINAL OUTPUT');
   const parentsByTarget = new Map<string, string[]>();
   rawEdges.forEach((edge) => {
+    if (edge.from.toLowerCase() === edge.to.toLowerCase()) return;
     const parents = parentsByTarget.get(edge.to);
     if (parents) parents.push(edge.from);
     else parentsByTarget.set(edge.to, [edge.from]);
@@ -730,10 +736,10 @@ function parseSql(sql: string): ParseResult {
     cache.set(id, depth); return depth;
   };
   const all = [
-    ...[...external].map(([id, kind]) => { const fields = externalFields.get(id) || []; return { id, label: id, kind, sql: '', columns: fields.length, fields, joinFields: [] as string[] }; }),
-    ...[...subqueries].map(([id, subquery]) => { const fields = selectFields(subquery.sql); return { id, label: subquery.label, kind: 'subquery' as NodeKind, sql: subquery.sql, columns: fields.length, fields, joinFields: [] as string[] }; }),
-    ...ctes.map((cte) => { const fields = selectFields(cte.body); return { id: cte.name, label: cte.name, kind: 'cte' as NodeKind, sql: cte.body, columns: fields.length, fields, joinFields: [] as string[] }; }),
-    (() => { const fields = selectFields(finalSql); return { id: 'FINAL OUTPUT', label: 'FINAL OUTPUT', kind: 'output' as NodeKind, sql: finalSql, columns: fields.length, fields, joinFields: [] as string[] }; })(),
+    ...[...external].map(([id, kind]) => { const fields = externalFields.get(id) || []; return { id, label: id, kind, isRecursive: false, sql: '', columns: fields.length, fields, joinFields: [] as string[] }; }),
+    ...[...subqueries].map(([id, subquery]) => { const fields = selectFields(subquery.sql); return { id, label: subquery.label, kind: 'subquery' as NodeKind, isRecursive: false, sql: subquery.sql, columns: fields.length, fields, joinFields: [] as string[] }; }),
+    ...ctes.map((cte) => { const fields = selectFields(cte.body); return { id: cte.name, label: cte.name, kind: 'cte' as NodeKind, isRecursive: recursiveCtes.has(cte.name.toLowerCase()), sql: cte.body, columns: fields.length, fields, joinFields: [] as string[] }; }),
+    (() => { const fields = selectFields(finalSql); return { id: 'FINAL OUTPUT', label: 'FINAL OUTPUT', kind: 'output' as NodeKind, isRecursive: false, sql: finalSql, columns: fields.length, fields, joinFields: [] as string[] }; })(),
   ];
   const nonOutputNodes = all.filter((node) => node.id !== 'FINAL OUTPUT');
   const maxPredecessorDepth = nonOutputNodes.reduce((max, node) => Math.max(max, node.kind === 'source' || node.kind === 'model' ? 0 : depthOf(node.id)), 0);
@@ -798,7 +804,7 @@ function parseSql(sql: string): ParseResult {
       });
     });
   });
-  return { nodes, edges, cteCount: ctes.length, joinCount: edges.filter((edge) => !['from', 'filter'].includes(edge.kind)).length };
+  return { nodes, edges, cteCount: ctes.length, joinCount: edges.filter((edge) => !['from', 'filter', 'recursive'].includes(edge.kind)).length, recursiveCount: recursiveCtes.size };
 }
 
 const kindLabel: Record<NodeKind, string> = { source: 'SOURCE', model: 'DBT MODEL', cte: 'CTE', subquery: 'SUBQUERY', output: 'OUTPUT' };
@@ -810,10 +816,14 @@ function escapeXml(value: string) {
 function createLineageSvg(nodes: FlowNode[], edges: FlowEdge[], width: number, height: number) {
   const nodeMap = new Map(nodes.map((node) => [node.id, node]));
   const nodeColor: Record<NodeKind, string> = { source: '#ba7c39', model: '#4c7195', cte: '#4c7b63', subquery: '#9a70ad', output: '#254c38' };
-  const edgeColor: Record<JoinKind, string> = { from: '#9fb0a6', filter: '#9a70ad', left: '#6d8d79', inner: '#768b9c', cross: '#b17a45', right: '#6d8d79', full: '#6d8d79' };
+  const edgeColor: Record<JoinKind, string> = { from: '#9fb0a6', filter: '#9a70ad', left: '#6d8d79', inner: '#768b9c', cross: '#b17a45', right: '#6d8d79', full: '#6d8d79', recursive: '#cf7b3a' };
   const edgeSvg = edges.map((edge) => {
     const from = nodeMap.get(edge.from), to = nodeMap.get(edge.to);
     if (!from || !to) return '';
+    if (edge.kind === 'recursive') {
+      const cy = from.y;
+      return `<path d="M ${from.x + 180} ${cy} C ${from.x + 200} ${cy - 52}, ${from.x + 26} ${cy - 52}, ${from.x + 46} ${cy}" fill="none" stroke="${edgeColor.recursive}" stroke-width="2" stroke-dasharray="4 3" marker-end="url(#arrow-recursive)"/>`;
+    }
     const x1 = from.x + 226, y1 = from.y + 54, x2 = to.x, y2 = to.y + 54;
     const bend = Math.max(60, (x2 - x1) * .5);
     const dash = edge.kind === 'left' || edge.kind === 'right' || edge.kind === 'full' ? ' stroke-dasharray="5 4"' : edge.kind === 'cross' || edge.kind === 'filter' ? ' stroke-dasharray="2 4"' : '';
@@ -823,9 +833,10 @@ function createLineageSvg(nodes: FlowNode[], edges: FlowEdge[], width: number, h
     const label = node.label.length > 29 ? `${node.label.slice(0, 28)}…` : node.label;
     const meta = node.columns ? `${node.columns} columns` : node.kind === 'source' ? 'Source relation' : 'Referenced relation';
     const joins = node.joinFields.length ? `⋈ ${node.joinFields.slice(0, 2).join(' · ')}${node.joinFields.length > 2 ? ` +${node.joinFields.length - 2}` : ''}` : '';
-    return `<g transform="translate(${node.x} ${node.y})"><rect width="226" height="110" rx="8" fill="#ffffff" stroke="#d7ddd8"/><rect x="13" y="12" width="17" height="17" rx="4" fill="${nodeColor[node.kind]}"/><text x="37" y="24" fill="#87918b" font-family="Arial,sans-serif" font-size="8" font-weight="700" letter-spacing="1">${escapeXml(kindLabel[node.kind])}</text><text x="13" y="51" fill="#18221d" font-family="ui-monospace,monospace" font-size="13" font-weight="700">${escapeXml(label)}</text><text x="13" y="72" fill="#929a95" font-family="Arial,sans-serif" font-size="9">${escapeXml(meta)}</text>${joins ? `<rect x="13" y="82" width="196" height="18" rx="4" fill="#f2f7f3"/><text x="18" y="94" fill="#587263" font-family="ui-monospace,monospace" font-size="7" font-weight="700">${escapeXml(joins)}</text>` : ''}</g>`;
+    const iconColor = node.isRecursive ? '#cf7b3a' : nodeColor[node.kind];
+    return `<g transform="translate(${node.x} ${node.y})"><rect width="226" height="110" rx="8" fill="#ffffff" stroke="${node.isRecursive ? '#d49250' : '#d7ddd8'}"/><rect x="13" y="12" width="17" height="17" rx="4" fill="${iconColor}"/><text x="21.5" y="24.5" fill="#ffffff" font-family="ui-monospace,monospace" font-size="10" font-weight="700" text-anchor="middle">${node.isRecursive ? '↻' : ''}</text><text x="37" y="24" fill="#87918b" font-family="Arial,sans-serif" font-size="8" font-weight="700" letter-spacing="1">${escapeXml(kindLabel[node.kind])}</text><text x="13" y="51" fill="#18221d" font-family="ui-monospace,monospace" font-size="13" font-weight="700">${escapeXml(label)}</text><text x="13" y="72" fill="#929a95" font-family="Arial,sans-serif" font-size="9">${escapeXml(meta)}</text>${joins ? `<rect x="13" y="82" width="196" height="18" rx="4" fill="#f2f7f3"/><text x="18" y="94" fill="#587263" font-family="ui-monospace,monospace" font-size="7" font-weight="700">${escapeXml(joins)}</text>` : ''}</g>`;
   }).join('');
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}"><defs><pattern id="grid" width="18" height="18" patternUnits="userSpaceOnUse"><circle cx="1" cy="1" r="0.8" fill="#cfd5d0"/></pattern><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M 0 0 L 10 5 L 0 10 z" fill="#899b90"/></marker></defs><rect width="100%" height="100%" fill="#f7f8f5"/><rect width="100%" height="100%" fill="url(#grid)"/>${edgeSvg}${nodeSvg}<text x="18" y="${height - 18}" fill="#7d8781" font-family="Arial,sans-serif" font-size="10">Exported from QLineage</text></svg>`;
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}"><defs><pattern id="grid" width="18" height="18" patternUnits="userSpaceOnUse"><circle cx="1" cy="1" r="0.8" fill="#cfd5d0"/></pattern><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M 0 0 L 10 5 L 0 10 z" fill="#899b90"/></marker><marker id="arrow-recursive" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M 0 0 L 10 5 L 0 10 z" fill="#cf7b3a"/></marker></defs><rect width="100%" height="100%" fill="#f7f8f5"/><rect width="100%" height="100%" fill="url(#grid)"/>${edgeSvg}${nodeSvg}<text x="18" y="${height - 18}" fill="#7d8781" font-family="Arial,sans-serif" font-size="10">Exported from QLineage</text></svg>`;
   return svg;
 }
 
@@ -1132,15 +1143,15 @@ const Canvas = memo(function Canvas({ result, selected, onSelect, multiSelected,
       <div className="canvas-grid" />
       {showLegend && <aside className="legend-popover">
         <div className="legend-popover-head"><strong>Graph legend</strong><button onClick={() => setShowLegend(false)} aria-label="Close legend">×</button></div>
-        <div className="legend-section"><span className="legend-label">NODES</span><div><span><i className="dot source" />Source</span><span><i className="dot model" />dbt model</span><span><i className="dot cte" />CTE</span><span><i className="dot subquery" />Subquery</span></div></div>
-        <div className="legend-section"><span className="legend-label">RELATIONSHIPS</span><div><span><i className="line-sample line-from" />FROM</span><span><i className="line-sample line-filter" />FILTER SUBQUERY</span><span><i className="line-sample line-left" />LEFT JOIN</span><span><i className="line-sample line-inner" />INNER JOIN</span><span><i className="line-sample line-cross" />CROSS JOIN</span></div></div>
-      </aside>}
-      <div className="graph" style={{ width: maxX, height: maxY, transform: `translate(${viewport.offset.x}px, ${viewport.offset.y}px) scale(${viewport.zoom})` }}>
-        <svg className="edges" width={maxX} height={maxY} aria-hidden="true"><defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" /></marker></defs>
-          {result.edges.map((edge) => { const from = map.get(edge.from), to = map.get(edge.to); if (!from || !to) return null; const x1 = from.x + 226, y1 = from.y + 54, x2 = to.x, y2 = to.y + 54, bend = Math.max(60, (x2 - x1) * .5), isActive = selected === edge.from || selected === edge.to || hoveredEdge === edge.id || multiSelected.has(edge.from) || multiSelected.has(edge.to); return <path key={edge.id} onMouseEnter={() => setHoveredEdge(edge.id)} onMouseLeave={() => setHoveredEdge((current) => current === edge.id ? null : current)} className={`edge edge-${edge.kind} ${isActive ? 'is-active' : ''} ${matches(edge.from) && matches(edge.to) ? '' : 'edge-muted'}`} d={`M ${x1} ${y1} C ${x1 + bend} ${y1}, ${x2 - bend} ${y2}, ${x2} ${y2}`} markerEnd="url(#arrow)" />; })}
-        </svg>
+         <div className="legend-section"><span className="legend-label">NODES</span><div><span><i className="dot source" />Source</span><span><i className="dot model" />dbt model</span><span><i className="dot cte" />CTE</span><span><i className="dot recursive" />Recursive CTE</span><span><i className="dot subquery" />Subquery</span></div></div>
+         <div className="legend-section"><span className="legend-label">RELATIONSHIPS</span><div><span><i className="line-sample line-from" />FROM</span><span><i className="line-sample line-filter" />FILTER SUBQUERY</span><span><i className="line-sample line-left" />LEFT JOIN</span><span><i className="line-sample line-inner" />INNER JOIN</span><span><i className="line-sample line-cross" />CROSS JOIN</span><span><i className="line-sample line-recursive" />RECURSIVE</span></div></div>
+       </aside>}
+       <div className="graph" style={{ width: maxX, height: maxY, transform: `translate(${viewport.offset.x}px, ${viewport.offset.y}px) scale(${viewport.zoom})` }}>
+         <svg className="edges" width={maxX} height={maxY} aria-hidden="true"><defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" /></marker><marker id="arrow-recursive" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#cf7b3a" /></marker></defs>
+           {result.edges.map((edge) => { const from = map.get(edge.from), to = map.get(edge.to); if (!from || !to) return null; const isActive = selected === edge.from || selected === edge.to || hoveredEdge === edge.id || multiSelected.has(edge.from) || multiSelected.has(edge.to); if (edge.kind === 'recursive') { const cy = from.y; return <path key={edge.id} onMouseEnter={() => setHoveredEdge(edge.id)} onMouseLeave={() => setHoveredEdge((current) => current === edge.id ? null : current)} className={`edge edge-recursive ${isActive ? 'is-active' : ''} ${matches(edge.from) ? '' : 'edge-muted'}`} d={`M ${from.x + 180} ${cy} C ${from.x + 200} ${cy - 52}, ${from.x + 26} ${cy - 52}, ${from.x + 46} ${cy}`} markerEnd="url(#arrow-recursive)" />; } const x1 = from.x + 226, y1 = from.y + 54, x2 = to.x, y2 = to.y + 54, bend = Math.max(60, (x2 - x1) * .5); return <path key={edge.id} onMouseEnter={() => setHoveredEdge(edge.id)} onMouseLeave={() => setHoveredEdge((current) => current === edge.id ? null : current)} className={`edge edge-${edge.kind} ${isActive ? 'is-active' : ''} ${matches(edge.from) && matches(edge.to) ? '' : 'edge-muted'}`} d={`M ${x1} ${y1} C ${x1 + bend} ${y1}, ${x2 - bend} ${y2}, ${x2} ${y2}`} markerEnd="url(#arrow)" />; })}
+         </svg>
         {marquee && <div className="marquee-selection" style={{ left: Math.min(marquee.x1, marquee.x2), top: Math.min(marquee.y1, marquee.y2), width: Math.abs(marquee.x2 - marquee.x1), height: Math.abs(marquee.y2 - marquee.y1) }} />}
-        {positionedNodes.map((node) => { const incoming = incomingByNode.get(node.id) || [], joinCount = incoming.reduce((count, edge) => count + Number(!['from', 'filter'].includes(edge.kind)), 0), columnHint = node.columns ? `${node.columns} columns` : node.kind === 'source' ? 'Source relation' : node.kind === 'subquery' ? 'Nested SELECT' : 'Referenced model'; return <button key={node.id} className={`flow-node kind-${node.kind} ${selected === node.id ? 'is-selected' : ''} ${multiSelected.has(node.id) ? 'is-multi-selected' : ''} ${matches(node.id) ? '' : 'is-muted'}`} style={{ left: node.x, top: node.y }} onMouseDown={(event) => startNodeDrag(event, node)} onClick={(event) => { if (justDraggedNode.current) { justDraggedNode.current = false; return; } if (event.metaKey || event.ctrlKey) { if (selected) onSelect(''); setMultiSelected((prev) => { const next = new Set(prev); if (next.has(node.id)) next.delete(node.id); else next.add(node.id); return next; }); } else { setMultiSelected(new Set([node.id])); onSelect(node.id); } }}><span className="node-top"><i className={`node-icon ${node.kind}`}>{node.kind === 'output' ? '✓' : node.kind === 'cte' ? 'C' : node.kind === 'subquery' ? 'S' : '▦'}</i><span>{kindLabel[node.kind]}</span></span><strong title={node.label}>{node.label}</strong><span className="node-meta">{columnHint}{joinCount > 0 && <em>{joinCount} joins</em>}</span>{node.joinFields.length > 0 && <span className="node-join-fields" title={node.joinFields.join(' · ')}>⋈ {node.joinFields.slice(0, 2).join(' · ')}{node.joinFields.length > 2 ? ` +${node.joinFields.length - 2}` : ''}</span>}<i className="port port-in" /><i className="port port-out" /></button>; })}
+        {positionedNodes.map((node) => { const incoming = incomingByNode.get(node.id) || [], joinCount = incoming.reduce((count, edge) => count + Number(!['from', 'filter', 'recursive'].includes(edge.kind)), 0), columnHint = node.columns ? `${node.columns} columns` : node.kind === 'source' ? 'Source relation' : node.kind === 'subquery' ? 'Nested SELECT' : 'Referenced model'; return <button key={node.id} className={`flow-node kind-${node.kind} ${node.isRecursive ? 'is-recursive' : ''} ${selected === node.id ? 'is-selected' : ''} ${multiSelected.has(node.id) ? 'is-multi-selected' : ''} ${matches(node.id) ? '' : 'is-muted'}`} style={{ left: node.x, top: node.y }} onMouseDown={(event) => startNodeDrag(event, node)} onClick={(event) => { if (justDraggedNode.current) { justDraggedNode.current = false; return; } if (event.metaKey || event.ctrlKey) { if (selected) onSelect(''); setMultiSelected((prev) => { const next = new Set(prev); if (next.has(node.id)) next.delete(node.id); else next.add(node.id); return next; }); } else { setMultiSelected(new Set([node.id])); onSelect(node.id); } }}><span className="node-top"><i className={`node-icon ${node.isRecursive ? 'recursive' : node.kind}`}>{node.isRecursive ? '↻' : node.kind === 'output' ? '✓' : node.kind === 'cte' ? 'C' : node.kind === 'subquery' ? 'S' : '▦'}</i><span>{kindLabel[node.kind]}</span></span><strong title={node.label}>{node.label}</strong><span className="node-meta">{columnHint}{joinCount > 0 && <em>{joinCount} joins</em>}</span>{node.joinFields.length > 0 && <span className="node-join-fields" title={node.joinFields.join(' · ')}>⋈ {node.joinFields.slice(0, 2).join(' · ')}{node.joinFields.length > 2 ? ` +${node.joinFields.length - 2}` : ''}</span>}<i className="port port-in" /><i className="port port-out" /></button>; })}
       </div>
       <div className="zoom-controls"><button onClick={() => scheduleViewport({ ...viewportRef.current, zoom: Math.min(1.3, viewportRef.current.zoom + .1) })} aria-label="Zoom in">+</button><span>{Math.round(viewport.zoom * 100)}%</span><button onClick={() => scheduleViewport({ ...viewportRef.current, zoom: Math.max(.45, viewportRef.current.zoom - .1) })} aria-label="Zoom out">−</button><button onClick={() => { if (Object.keys(nodePositionsRef.current).length > 0) { setUndoStack((prev) => [...prev.slice(-30), { ...nodePositionsRef.current }]); setRedoStack([]); } setNodePositions({}); scheduleViewport({ zoom: defaultZoom, offset: { x: 18, y: 6 } }); }} aria-label="Reset view">⌖</button></div>
       <button className={`legend-corner-button ${showLegend ? 'active' : ''}`} onClick={() => setShowLegend((open) => !open)} aria-expanded={showLegend} aria-label="Toggle graph legend">Legend <span>{showLegend ? '×' : '?'}</span></button>
@@ -1150,14 +1161,15 @@ const Canvas = memo(function Canvas({ result, selected, onSelect, multiSelected,
 
 const UpstreamDependencies = memo(function UpstreamDependencies({ edges, nodes, onSelect }: { edges: FlowEdge[]; nodes: FlowNode[]; onSelect: (id: string) => void }) {
   const nodeById = useMemo(() => new Map(nodes.map((node) => [node.id, node])), [nodes]);
+  const nonRecursiveEdges = useMemo(() => edges.filter((e) => e.kind !== 'recursive'), [edges]);
   return <section className="inspect-section upstream-section">
-    <div className="section-title"><h3>UPSTREAM COLUMNS</h3><span>{edges.length}</span></div>
+    <div className="section-title"><h3>UPSTREAM COLUMNS</h3><span>{nonRecursiveEdges.length}</span></div>
     <div className="dependency-list">
-      {edges.length ? edges.map((edge) => {
+      {nonRecursiveEdges.length ? nonRecursiveEdges.map((edge) => {
         const node = nodeById.get(edge.from);
         if (!node) return null;
         return <div className="dependency-card" key={edge.id}>
-          <button onClick={() => onSelect(edge.from)}><i className={`mini-icon ${node.kind}`}>↳</i><span><strong>{node.label}</strong><small>{edge.kind === 'from' ? 'Direct source' : edge.kind === 'filter' ? 'Filter subquery' : `${edge.kind.toUpperCase()} JOIN`}</small>{edge.joinColumns?.length ? <em className="dependency-join-fields">⋈ {edge.joinColumns.join(' · ')}</em> : null}</span><b>›</b></button>
+          <button onClick={() => onSelect(edge.from)}><i className={`mini-icon ${node.isRecursive ? 'recursive' : node.kind}`}>↳</i><span><strong>{node.label}</strong><small>{edge.kind === 'from' ? 'Direct source' : edge.kind === 'filter' ? 'Filter subquery' : `${edge.kind.toUpperCase()} JOIN`}</small>{edge.joinColumns?.length ? <em className="dependency-join-fields">⋈ {edge.joinColumns.join(' · ')}</em> : null}</span><b>›</b></button>
           {node.fields.length ? <div className="field-list">{node.fields.slice(0, 8).map((field) => <div key={`${node.id}-${field.name}`}><code>{field.name}</code><span className={field.inferred ? '' : 'unknown'}>{field.type}</span></div>)}{node.fields.length > 8 && <small>+{node.fields.length - 8} more columns</small>}</div> : <p className="field-empty">Schema information is not available in this SQL.</p>}
         </div>;
       }) : <p className="empty-state">This is an origin node.</p>}
@@ -1433,9 +1445,9 @@ export default function Home() {
       {showInspector && <aside className="inspector-panel">
         {selectedNode ? (
           <>
-            <div className="inspector-head"><div><span className={`type-chip ${selectedNode.kind}`}>{kindLabel[selectedNode.kind]}</span><h2>{breakableIdentifier(selectedNode.label)}</h2></div><div className="inspector-actions"><button className="sidebar-icon-button" onClick={() => { handleSelectNode(''); setMultiSelected(new Set()); }} aria-label="Hide inspector" title="Hide inspector"><span aria-hidden="true">⇥</span></button></div></div>
-            <div className="health-card"><span className="health-icon">✓</span><div><strong>Parsed successfully</strong><small>No circular dependencies found</small></div></div><SelectedOutputColumns node={selectedNode} />
-            <section className="inspect-section"><div className="section-title"><h3>OVERVIEW</h3></div><dl><div><dt>Type</dt><dd>{kindLabel[selectedNode.kind]}</dd></div><div><dt>Columns</dt><dd>{selectedNode.columns || '—'}</dd></div><div><dt>Upstream</dt><dd>{incoming.length}</dd></div><div><dt>Downstream</dt><dd>{outgoing.length}</dd></div></dl></section>
+            <div className="inspector-head"><div><span className={`type-chip ${selectedNode.isRecursive ? 'recursive' : selectedNode.kind}`}>{selectedNode.isRecursive ? '↻ RECURSIVE CTE' : kindLabel[selectedNode.kind]}</span><h2>{breakableIdentifier(selectedNode.label)}</h2></div><div className="inspector-actions"><button className="sidebar-icon-button" onClick={() => { handleSelectNode(''); setMultiSelected(new Set()); }} aria-label="Hide inspector" title="Hide inspector"><span aria-hidden="true">⇥</span></button></div></div>
+            <div className={`health-card ${selectedNode.isRecursive ? 'health-recursive' : ''}`}><span className="health-icon">{selectedNode.isRecursive ? '↻' : '✓'}</span><div><strong>{selectedNode.isRecursive ? 'Recursive CTE detected' : 'Parsed successfully'}</strong><small>{selectedNode.isRecursive ? 'This CTE references itself via UNION ALL' : 'No circular dependencies found'}</small></div></div><SelectedOutputColumns node={selectedNode} />
+            <section className="inspect-section"><div className="section-title"><h3>OVERVIEW</h3></div><dl><div><dt>Type</dt><dd className={selectedNode.isRecursive ? 'recursive-type-value' : ''}>{selectedNode.isRecursive ? 'Recursive CTE' : kindLabel[selectedNode.kind]}</dd></div><div><dt>Columns</dt><dd>{selectedNode.columns || '—'}</dd></div><div><dt>Upstream</dt><dd>{incoming.filter(e => e.kind !== 'recursive').length}</dd></div><div><dt>Downstream</dt><dd>{outgoing.length}</dd></div>{selectedNode.isRecursive && <div><dt>Pattern</dt><dd className="recursive-type-value">Anchor + Recursive</dd></div>}</dl></section>
             <UpstreamDependencies edges={incoming} nodes={result.nodes} onSelect={(id) => { handleSelectNode(id); setMultiSelected(new Set([id])); }} />
             {incoming.some((edge) => edge.condition) && <section className="inspect-section join-section"><div className="section-title"><h3>JOIN CONDITIONS</h3><span>{incoming.filter((edge) => edge.condition).length}</span></div>{incoming.filter((edge) => edge.condition).slice(0, 3).map((edge) => <div className="join-code" key={edge.id}><span>{edge.kind} join</span>{edge.joinColumns?.length ? <div className="join-columns">{edge.joinColumns.map((column) => <b key={column}>⋈ {column}</b>)}</div> : null}<code>{edge.condition}</code></div>)}</section>}
             {selectedNode.sql && <section className="inspect-section sql-preview"><div className="section-title"><h3>SQL PREVIEW</h3><button onClick={() => navigator.clipboard?.writeText(selectedNode.sql)}>Copy</button></div><pre tabIndex={0}>{selectedNode.sql}</pre></section>}
@@ -1471,7 +1483,7 @@ export default function Home() {
         ) : (
           <div className="inspector-head"><div><span className="type-chip">NODE</span><h2>No node</h2></div><div className="inspector-actions"><button className="sidebar-icon-button" onClick={() => setShowInspector(false)}><span aria-hidden="true">⇥</span></button></div></div>
         )}
-        <footer className="inspector-footer"><span><i />{result.cteCount} CTEs</span><span><i />{result.joinCount} joins</span><span><i />{result.nodes.filter((n) => n.kind === 'source' || n.kind === 'model').length} sources</span></footer>
+        <footer className="inspector-footer"><span><i />{result.cteCount} CTEs</span>{result.recursiveCount > 0 && <span><i className="recursive" />{result.recursiveCount} recursive</span>}<span><i />{result.joinCount} joins</span><span><i />{result.nodes.filter((n) => n.kind === 'source' || n.kind === 'model').length} sources</span></footer>
       </aside>}
     </div><ProductGuide activeSection={guideTab} onClose={() => setGuideTab(null)} />{notice && <div className="toast"><span>✓</span>{notice}</div>}
   </main>;
