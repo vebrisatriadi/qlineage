@@ -1,274 +1,13 @@
 'use client';
 
 import { ChangeEvent, MouseEvent as ReactMouseEvent, WheelEvent as ReactWheelEvent, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import CodeMirror from '@uiw/react-codemirror';
-import { sql as sqlLanguage } from '@codemirror/lang-sql';
-import { foldService, HighlightStyle, syntaxHighlighting } from '@codemirror/language';
-import { tags } from '@lezer/highlight';
-import { EditorView } from '@codemirror/view';
+import { SqlEditor } from './components/SqlEditor';
+import { traceDependencies } from './lib/graph';
+import { breakableIdentifier, kindLabel } from './lib/lineage-types';
+import type { ColumnInfo, FlowEdge, FlowNode, JoinKind, NodeKind, ParseResult } from './lib/lineage-types';
 
-type NodeKind = 'source' | 'model' | 'cte' | 'subquery' | 'output';
-type JoinKind = 'from' | 'filter' | 'left' | 'inner' | 'cross' | 'right' | 'full' | 'recursive';
-type ColumnInfo = { name: string; type: string; inferred: boolean };
-type FlowNode = { id: string; label: string; kind: NodeKind; isRecursive: boolean; sql: string; columns: number; fields: ColumnInfo[]; joinFields: string[]; row: number; x: number; y: number };
-type FlowEdge = { id: string; from: string; to: string; kind: JoinKind; condition?: string; joinColumns?: string[]; sourceAlias?: string };
-type ParseResult = { nodes: FlowNode[]; edges: FlowEdge[]; cteCount: number; joinCount: number; recursiveCount: number };
-
-// Parser regression fixture; it is intentionally not loaded into the workspace.
-// eslint-disable-next-line @typescript-eslint/no-unused-vars
-const SAMPLE_SQL = `WITH RECURSIVE 
--------------------------------------------------------------------
--- LAYER 1: RECURSIVE GRAPH LINEAGE (BOM Breakdown)
--------------------------------------------------------------------
-bom_lineage AS (
-  -- Anchor Member: Komponen Utama (Level 1)
-  SELECT 
-    parent_assembly_id, child_component_id, quantity_required,
-    1 AS bom_level,
-    CAST(parent_assembly_id AS STRING) || ' -> ' || CAST(child_component_id AS STRING) AS lineage_path
-  FROM manufacturing.bill_of_materials
-  WHERE parent_assembly_id = 'ASMB-EXECUTOR-9000'
-
-  UNION ALL
-
-  -- Recursive Member: Membuka Komponen di dalam Komponen (Sub-Assemblies)
-  SELECT 
-    child.parent_assembly_id, child.child_component_id,
-    parent.quantity_required * child.quantity_required,
-    parent.bom_level + 1,
-    parent.lineage_path || ' -> ' || CAST(child.child_component_id AS STRING)
-  FROM manufacturing.bill_of_materials child
-  INNER JOIN bom_lineage parent ON child.parent_assembly_id = parent.child_component_id
-  WHERE parent.bom_level < 6
-),
-
--------------------------------------------------------------------
--- LAYER 2: MASTER DATA & TRANSACTIONAL STAGING
--------------------------------------------------------------------
-stg_components AS (SELECT component_id, component_name, category_id, vendor_id FROM catalog.components),
-stg_categories AS (SELECT category_id, category_name FROM catalog.categories),
-stg_vendors AS (SELECT vendor_id, vendor_name, country_id, credit_score FROM vendors.profiles),
-stg_countries AS (SELECT country_id, country_name, region_id FROM geography.countries),
-stg_regions AS (SELECT region_id, region_name FROM geography.regions),
-
-stg_po_headers AS (SELECT po_id, vendor_id, po_date, status_id FROM procurement.po_headers),
-stg_po_items AS (SELECT po_item_id, po_id, component_id, unit_price, qty_ordered FROM procurement.po_items),
-stg_po_status AS (SELECT status_id, status_name FROM procurement.po_statuses),
-
-stg_inventory AS (SELECT warehouse_id, component_id, stock_on_hand, stock_reserved FROM inventory.stocks),
-stg_warehouses AS (SELECT warehouse_id, warehouse_name, facility_id FROM inventory.warehouses),
-stg_facilities AS (SELECT facility_id, facility_name, zone_id FROM inventory.facilities),
-stg_zones AS (SELECT zone_id, zone_name FROM inventory.zones),
-
--------------------------------------------------------------------
--- LAYER 3: DEEP NESTED JOINS ACROSS DOMAINS
--------------------------------------------------------------------
-flattened_component_lineage AS (
-  -- Join Komponen dengan Struktur BOM Rekursif + Vendor + Geografi
-  SELECT 
-    b.lineage_path, b.bom_level, b.quantity_required,
-    c.component_id, c.component_name,
-    cat.category_name,
-    v.vendor_name, v.credit_score,
-    cnt.country_name, reg.region_name
-  FROM bom_lineage b
-  INNER JOIN stg_components c ON b.child_component_id = c.component_id
-  INNER JOIN stg_categories cat ON c.category_id = cat.category_id
-  INNER JOIN stg_vendors v ON c.vendor_id = v.vendor_id
-  INNER JOIN stg_countries cnt ON v.country_id = cnt.country_id
-  INNER JOIN stg_regions reg ON cnt.region_id = reg.region_id
-),
-
-flattened_procurement AS (
-  -- Join Pengadaan & PO: Header -> Items -> Status
-  SELECT 
-    poi.component_id, poi.unit_price, poi.qty_ordered,
-    poh.po_date, pos.status_name
-  FROM stg_po_items poi
-  INNER JOIN stg_po_headers poh ON poi.po_id = poh.po_id
-  INNER JOIN stg_po_status pos ON poh.status_id = pos.status_id
-  WHERE pos.status_name IN ('APPROVED', 'RECEIVED')
-),
-
-flattened_inventory AS (
-  -- Join Gudang & Stok: Stock -> Warehouse -> Facility -> Zone
-  SELECT 
-    inv.component_id, inv.stock_on_hand, inv.stock_reserved,
-    wh.warehouse_name, fac.facility_name, zn.zone_name
-  FROM stg_inventory inv
-  INNER JOIN stg_warehouses wh ON inv.warehouse_id = wh.warehouse_id
-  INNER JOIN stg_facilities fac ON wh.facility_id = fac.facility_id
-  INNER JOIN stg_zones zn ON fac.zone_id = zn.zone_id
-),
-
--------------------------------------------------------------------
--- LAYER 4: CROSS-CHAIN CONSOLIDATION (Fact Integration)
--------------------------------------------------------------------
-consolidated_supply_chain AS (
-  SELECT 
-    comp.lineage_path, comp.bom_level, comp.component_id, comp.component_name,
-    comp.category_name, comp.vendor_name, comp.region_name,
-    
-    -- Invetory Metrics
-    COALESCE(inv.stock_on_hand, 0) AS stock_on_hand,
-    COALESCE(inv.stock_reserved, 0) AS stock_reserved,
-    inv.facility_name, inv.zone_name,
-    
-    -- Procurement Metrics
-    proc.unit_price AS last_po_unit_price,
-    proc.qty_ordered AS last_po_qty,
-    proc.po_date,
-    
-    -- Risk Score Calculation
-    (comp.bom_level * 10) + (100 - comp.credit_score) AS risk_index
-  FROM flattened_component_lineage comp
-  LEFT JOIN flattened_inventory inv ON comp.component_id = inv.component_id
-  LEFT JOIN flattened_procurement proc ON comp.component_id = proc.component_id
-)
-
--------------------------------------------------------------------
--- FINAL EXPOSURE
--------------------------------------------------------------------
-SELECT 
-  lineage_path, bom_level, component_name, category_name, vendor_name,
-  stock_on_hand, stock_reserved, last_po_unit_price,
-  risk_index,
-  DENSE_RANK() OVER (PARTITION BY bom_level ORDER BY risk_index DESC) AS highest_risk_rank
-FROM consolidated_supply_chain
-WHERE stock_on_hand < (stock_reserved * 1.5)
-ORDER BY bom_level ASC, risk_index DESC;`;
-
-const sqlEditorTheme = EditorView.theme({
-  '&': { height: '100%', backgroundColor: '#fbfcfa', color: '#35423a' },
-  '.cm-content': { padding: '13px 12px 80px 18px', caretColor: '#244c38', fontFamily: 'var(--font-geist-mono), SFMono-Regular, Consolas, monospace', fontSize: '12px', lineHeight: '21px' },
-  '.cm-gutters': { backgroundColor: '#f5f7f4', color: '#9aa39d', borderRight: '1px solid #ebeeeb', paddingTop: '0', fontFamily: 'var(--font-geist-mono), SFMono-Regular, Consolas, monospace', fontSize: '12px', lineHeight: '21px' },
-  '.cm-lineNumbers .cm-gutterElement': { minWidth: '34px', padding: '0 8px 0 6px', lineHeight: '21px', textAlign: 'right' },
-  '.cm-line': { lineHeight: '21px' },
-  '.cm-activeLine, .cm-activeLineGutter': { backgroundColor: '#eff5f0' },
-  '.cm-selectionBackground': { backgroundColor: '#cde2d4 !important' },
-  '&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground': { backgroundColor: '#cde2d4 !important' },
-  '.cm-content ::selection': { backgroundColor: '#cde2d4 !important' },
-  '.cm-matchingBracket': { backgroundColor: '#dfeee4', outline: '1px solid #9ab8a3' },
-  '.cm-tooltip': { border: '1px solid #d9e1dc', borderRadius: '6px', boxShadow: '0 8px 20px rgba(31, 48, 38, .12)' },
-});
-
-const sqlEditorDarkTheme = EditorView.theme({
-  '&': {
-    backgroundColor: '#111813',
-    color: '#d7e4da',
-  },
-  '.cm-content': {
-    caretColor: '#d7f1df',
-  },
-  '.cm-cursor, .cm-dropCursor': {
-    borderLeftColor: '#d7f1df',
-  },
-  '.cm-gutters': {
-    backgroundColor: '#151e18',
-    color: '#829087',
-    borderRightColor: '#29362e',
-  },
-  '.cm-activeLine, .cm-activeLineGutter': {
-    backgroundColor: '#1d2921',
-  },
-  '.cm-selectionBackground, &.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground': {
-    backgroundColor: '#42664f !important',
-  },
-  '.cm-matchingBracket': {
-    backgroundColor: '#31543e',
-    outlineColor: '#71a283',
-  },
-}, { dark: true });
-
-const sqlEditorDarkHighlight = HighlightStyle.define([
-  { tag: tags.keyword, color: '#d7a8ef' },
-  { tag: [tags.name, tags.propertyName], color: '#f29b9c' },
-  { tag: [tags.function(tags.variableName), tags.labelName], color: '#8ac8f1' },
-  { tag: [tags.typeName, tags.number, tags.className, tags.namespace], color: '#e4c77c' },
-  { tag: [tags.operator, tags.operatorKeyword], color: '#9ed2c0' },
-  { tag: [tags.string, tags.special(tags.string)], color: '#a9ce84' },
-  { tag: [tags.comment, tags.meta], color: '#809087' },
-  { tag: tags.invalid, color: '#f6c7c2' },
-]);
-
-function matchingSqlParen(sql: string, open: number) {
-  let depth = 1, quote = '', lineComment = false, blockComment = false;
-  for (let index = open + 1; index < sql.length; index++) {
-    const char = sql[index], next = sql[index + 1];
-    if (lineComment) { if (char === '\n') lineComment = false; continue; }
-    if (blockComment) { if (char === '*' && next === '/') { blockComment = false; index++; } continue; }
-    if (quote) {
-      if (char === quote && next === quote) { index++; continue; }
-      if (char === quote && sql[index - 1] !== '\\') quote = '';
-      continue;
-    }
-    if (char === '-' && next === '-') { lineComment = true; index++; continue; }
-    if (char === '/' && next === '*') { blockComment = true; index++; continue; }
-    if (char === "'" || char === '"' || char === '`') { quote = char; continue; }
-    if (char === '(') depth++;
-    if (char === ')' && --depth === 0) return index;
-  }
-  return -1;
-}
-
-function selectFoldEnd(sql: string, start: number) {
-  let depth = 0, quote = '', lineComment = false, blockComment = false;
-  for (let index = start; index < sql.length; index++) {
-    const char = sql[index], next = sql[index + 1];
-    if (lineComment) { if (char === '\n') lineComment = false; continue; }
-    if (blockComment) { if (char === '*' && next === '/') { blockComment = false; index++; } continue; }
-    if (quote) {
-      if (char === quote && next === quote) { index++; continue; }
-      if (char === quote && sql[index - 1] !== '\\') quote = '';
-      continue;
-    }
-    if (char === '-' && next === '-') { lineComment = true; index++; continue; }
-    if (char === '/' && next === '*') { blockComment = true; index++; continue; }
-    if (char === "'" || char === '"' || char === '`') { quote = char; continue; }
-    if (char === '(') depth++;
-    if (char === ')') { if (depth === 0) return index; depth--; }
-    if (char === ';' && depth === 0) return index;
-  }
-  return sql.length;
-}
-
-const sqlFoldCache = new WeakMap<object, Map<number, { from: number; to: number }>>();
-const sqlFoldExtension = foldService.of((state, lineStart, lineEnd) => {
-  let ranges = sqlFoldCache.get(state.doc);
-  if (!ranges) {
-    ranges = new Map();
-    const sql = state.doc.toString();
-    for (let lineNumber = 1; lineNumber <= state.doc.lines; lineNumber++) {
-      const line = state.doc.line(lineNumber);
-      const code = line.text.replace(/--.*$/, '');
-      const cte = /\b[\w"`-]+\s+as\s*\(/i.exec(code);
-      if (cte) {
-        const relativeOpen = cte.index + cte[0].lastIndexOf('(');
-        const close = matchingSqlParen(sql, line.from + relativeOpen);
-        if (close > line.to + 1) ranges.set(line.from, { from: line.to, to: close });
-        continue;
-      }
-      const select = /\bselect\b/i.exec(code);
-      if (select) {
-        const end = selectFoldEnd(sql, line.from + select.index + select[0].length);
-        if (end > line.to + 1) ranges.set(line.from, { from: line.to, to: end });
-      }
-    }
-    sqlFoldCache.set(state.doc, ranges);
-  }
-  return ranges.get(lineStart) || (lineEnd !== lineStart ? ranges.get(state.doc.lineAt(lineStart).from) : null) || null;
-});
-
-const sqlEditorExtensions = [
-  sqlLanguage(),
-  sqlFoldExtension,
-  sqlEditorTheme,
-  EditorView.contentAttributes.of({ 'aria-label': 'SQL editor' }),
-];
 
 function cleanName(value: string) { return value.replace(/["'`]/g, '').trim(); }
-
-function breakableIdentifier(value: string) { return value.replace(/_/g, '_\u200b'); }
 
 function lineNumberAt(sql: string, index: number) { return sql.slice(0, index).split('\n').length; }
 
@@ -807,8 +546,6 @@ function parseSql(sql: string): ParseResult {
   return { nodes, edges, cteCount: ctes.length, joinCount: edges.filter((edge) => !['from', 'filter', 'recursive'].includes(edge.kind)).length, recursiveCount: recursiveCtes.size };
 }
 
-const kindLabel: Record<NodeKind, string> = { source: 'SOURCE', model: 'DBT MODEL', cte: 'CTE', subquery: 'SUBQUERY', output: 'OUTPUT' };
-
 function escapeXml(value: string) {
   return value.replace(/[&<>"']/g, (character) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;' })[character] || character);
 }
@@ -875,11 +612,12 @@ async function exportLineage(nodes: FlowNode[], edges: FlowEdge[], width: number
   if (blob) downloadBlob(blob, format);
 }
 
-const Canvas = memo(function Canvas({ result, selected, onSelect, multiSelected, setMultiSelected, visualizeCount, query }: { result: ParseResult; selected: string; onSelect: (id: string) => void; multiSelected: Set<string>; setMultiSelected: React.Dispatch<React.SetStateAction<Set<string>>>; visualizeCount: number; query: string }) {
+const Canvas = memo(function Canvas({ result, selected, onSelect, multiSelected, setMultiSelected, query }: { result: ParseResult; selected: string; onSelect: (id: string) => void; multiSelected: Set<string>; setMultiSelected: React.Dispatch<React.SetStateAction<Set<string>>>; query: string }) {
   const defaultZoom = typeof window !== 'undefined' ? (window.innerWidth <= 480 ? 0.55 : window.innerWidth <= 860 ? 0.65 : window.innerWidth <= 1024 ? 0.72 : 0.78) : 0.78;
   const [viewport, setViewport] = useState({ zoom: defaultZoom, offset: { x: 18, y: 6 } });
   const [showLegend, setShowLegend] = useState(false);
   const [showExportMenu, setShowExportMenu] = useState(false);
+  const [impactTrace, setImpactTrace] = useState(false);
   const [hoveredEdge, setHoveredEdge] = useState<string | null>(null);
   const [nodePositions, setNodePositions] = useState<Record<string, { x: number; y: number }>>({});
   const nodePositionsRef = useRef(nodePositions);
@@ -891,13 +629,6 @@ const Canvas = memo(function Canvas({ result, selected, onSelect, multiSelected,
   const [redoStack, setRedoStack] = useState<Record<string, { x: number; y: number }>[]>([]);
   const dragStartPositions = useRef<Record<string, { x: number; y: number }> | null>(null);
 
-  useEffect(() => {
-    setNodePositions({});
-    setUndoStack([]);
-    setRedoStack([]);
-    dragStartPositions.current = null;
-  }, [result, visualizeCount]);
-
   const drag = useRef<{ x: number; y: number; ox: number; oy: number; moved: boolean } | null>(null);
   const nodeDrag = useRef<{ id: string; x: number; y: number; pointerX: number; pointerY: number } | null>(null);
   const justDraggedNode = useRef(false);
@@ -905,6 +636,10 @@ const Canvas = memo(function Canvas({ result, selected, onSelect, multiSelected,
   const viewportFrame = useRef<number | null>(null);
   const nodeFrame = useRef<number | null>(null);
   const pendingNodeMove = useRef<{ id: string; x: number; y: number } | null>(null);
+  const [marquee, setMarquee] = useState<{ x1: number; y1: number; x2: number; y2: number } | null>(null);
+  const marqueeRef = useRef<{ x1: number; y1: number; x2: number; y2: number } | null>(null);
+  const groupDragOrigins = useRef<Map<string, { x: number; y: number }> | null>(null);
+  const pendingGroupMove = useRef<Record<string, { x: number; y: number }> | null>(null);
 
   const handleUndo = useCallback(() => {
     setUndoStack((prevUndo) => {
@@ -972,10 +707,6 @@ const Canvas = memo(function Canvas({ result, selected, onSelect, multiSelected,
     window.addEventListener('keydown', handleKeyDown, true);
     return () => window.removeEventListener('keydown', handleKeyDown, true);
   }, [handleUndo, handleRedo]);
-  const [marquee, setMarquee] = useState<{ x1: number; y1: number; x2: number; y2: number } | null>(null);
-  const marqueeRef = useRef<{ x1: number; y1: number; x2: number; y2: number } | null>(null);
-  const groupDragOrigins = useRef<Map<string, { x: number; y: number }> | null>(null);
-  const pendingGroupMove = useRef<Record<string, { x: number; y: number }> | null>(null);
   const positionedNodes = useMemo(() => result.nodes.map((node) => ({ ...node, ...(nodePositions[node.id] || {}) })), [result.nodes, nodePositions]);
   const map = useMemo(() => new Map(positionedNodes.map((node) => [node.id, node])), [positionedNodes]);
   const { maxX, maxY } = useMemo(() => positionedNodes.reduce((bounds, node) => ({ maxX: Math.max(bounds.maxX, node.x + 260), maxY: Math.max(bounds.maxY, node.y + 140) }), { maxX: 1100, maxY: 680 }), [positionedNodes]);
@@ -988,6 +719,13 @@ const Canvas = memo(function Canvas({ result, selected, onSelect, multiSelected,
     });
     return incoming;
   }, [result.edges]);
+  const traceActive = impactTrace && Boolean(selected);
+  const { upstreamTrace, downstreamTrace, tracedNodes } = useMemo(() => {
+    if (!traceActive) return { upstreamTrace: new Set<string>(), downstreamTrace: new Set<string>(), tracedNodes: new Set<string>() };
+    const upstreamTrace = traceDependencies(result.edges, selected, 'upstream');
+    const downstreamTrace = traceDependencies(result.edges, selected, 'downstream');
+    return { upstreamTrace, downstreamTrace, tracedNodes: new Set([...upstreamTrace, ...downstreamTrace]) };
+  }, [result.edges, selected, traceActive]);
   const normalizedQuery = query.trim().toLowerCase();
   const matches = (id: string) => !normalizedQuery || id.toLowerCase().includes(normalizedQuery);
   const scheduleViewport = (next: typeof viewport) => {
@@ -1136,6 +874,7 @@ const Canvas = memo(function Canvas({ result, selected, onSelect, multiSelected,
       <div className="canvas-history-actions">
         <button className="history-button" onClick={handleUndo} disabled={undoStack.length === 0} title="Undo node move (Ctrl+Z / Cmd+Z)" aria-label="Undo node move"><span aria-hidden="true">↺</span> Undo</button>
         <button className="history-button" onClick={handleRedo} disabled={redoStack.length === 0} title="Redo node move (Ctrl+Y / Cmd+Shift+Z)" aria-label="Redo node move"><span aria-hidden="true">↻</span> Redo</button>
+        <button className={`history-button impact-button ${traceActive ? 'active' : ''}`} onClick={() => setImpactTrace((active) => !active)} disabled={!selected} title={selected ? 'Highlight every upstream and downstream dependency' : 'Select one node to trace its impact'} aria-pressed={traceActive}><span aria-hidden="true">◎</span> Trace</button>
       </div>
       <div className="export-actions"><button className="export-button" onClick={() => setShowExportMenu((open) => !open)} aria-expanded={showExportMenu}>Export <b aria-hidden="true">⌄</b></button>{showExportMenu && <div className="export-menu" role="menu"><button role="menuitem" onClick={() => { setShowExportMenu(false); void exportLineage(positionedNodes, result.edges, maxX, maxY, 'svg'); }}>SVG</button><button role="menuitem" onClick={() => { setShowExportMenu(false); void exportLineage(positionedNodes, result.edges, maxX, maxY, 'png'); }}>PNG</button><button role="menuitem" onClick={() => { setShowExportMenu(false); void exportLineage(positionedNodes, result.edges, maxX, maxY, 'jpg'); }}>JPG</button></div>}</div>
     </div>
@@ -1148,10 +887,10 @@ const Canvas = memo(function Canvas({ result, selected, onSelect, multiSelected,
        </aside>}
        <div className="graph" style={{ width: maxX, height: maxY, transform: `translate(${viewport.offset.x}px, ${viewport.offset.y}px) scale(${viewport.zoom})` }}>
          <svg className="edges" width={maxX} height={maxY} aria-hidden="true"><defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" /></marker><marker id="arrow-recursive" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#cf7b3a" /></marker></defs>
-           {result.edges.map((edge) => { const from = map.get(edge.from), to = map.get(edge.to); if (!from || !to) return null; const isActive = selected === edge.from || selected === edge.to || hoveredEdge === edge.id || multiSelected.has(edge.from) || multiSelected.has(edge.to); if (edge.kind === 'recursive') { const cy = from.y; return <path key={edge.id} onMouseEnter={() => setHoveredEdge(edge.id)} onMouseLeave={() => setHoveredEdge((current) => current === edge.id ? null : current)} className={`edge edge-recursive ${isActive ? 'is-active' : ''} ${matches(edge.from) ? '' : 'edge-muted'}`} d={`M ${from.x + 180} ${cy} C ${from.x + 200} ${cy - 52}, ${from.x + 26} ${cy - 52}, ${from.x + 46} ${cy}`} markerEnd="url(#arrow-recursive)" />; } const x1 = from.x + 226, y1 = from.y + 54, x2 = to.x, y2 = to.y + 54, bend = Math.max(60, (x2 - x1) * .5); return <path key={edge.id} onMouseEnter={() => setHoveredEdge(edge.id)} onMouseLeave={() => setHoveredEdge((current) => current === edge.id ? null : current)} className={`edge edge-${edge.kind} ${isActive ? 'is-active' : ''} ${matches(edge.from) && matches(edge.to) ? '' : 'edge-muted'}`} d={`M ${x1} ${y1} C ${x1 + bend} ${y1}, ${x2 - bend} ${y2}, ${x2} ${y2}`} markerEnd="url(#arrow)" />; })}
+           {result.edges.map((edge) => { const from = map.get(edge.from), to = map.get(edge.to); if (!from || !to) return null; const isActive = selected === edge.from || selected === edge.to || hoveredEdge === edge.id || multiSelected.has(edge.from) || multiSelected.has(edge.to); const isTraced = traceActive && tracedNodes.has(edge.from) && tracedNodes.has(edge.to); if (edge.kind === 'recursive') { const cy = from.y; return <path key={edge.id} onMouseEnter={() => setHoveredEdge(edge.id)} onMouseLeave={() => setHoveredEdge((current) => current === edge.id ? null : current)} className={`edge edge-recursive ${isActive ? 'is-active' : ''} ${isTraced ? 'is-traced' : ''} ${matches(edge.from) ? '' : 'edge-muted'} ${traceActive && !isTraced ? 'trace-muted' : ''}`} d={`M ${from.x + 180} ${cy} C ${from.x + 200} ${cy - 52}, ${from.x + 26} ${cy - 52}, ${from.x + 46} ${cy}`} markerEnd="url(#arrow-recursive)" />; } const x1 = from.x + 226, y1 = from.y + 54, x2 = to.x, y2 = to.y + 54, bend = Math.max(60, (x2 - x1) * .5); return <path key={edge.id} onMouseEnter={() => setHoveredEdge(edge.id)} onMouseLeave={() => setHoveredEdge((current) => current === edge.id ? null : current)} className={`edge edge-${edge.kind} ${isActive ? 'is-active' : ''} ${isTraced ? 'is-traced' : ''} ${matches(edge.from) && matches(edge.to) ? '' : 'edge-muted'} ${traceActive && !isTraced ? 'trace-muted' : ''}`} d={`M ${x1} ${y1} C ${x1 + bend} ${y1}, ${x2 - bend} ${y2}, ${x2} ${y2}`} markerEnd="url(#arrow)" />; })}
          </svg>
         {marquee && <div className="marquee-selection" style={{ left: Math.min(marquee.x1, marquee.x2), top: Math.min(marquee.y1, marquee.y2), width: Math.abs(marquee.x2 - marquee.x1), height: Math.abs(marquee.y2 - marquee.y1) }} />}
-        {positionedNodes.map((node) => { const incoming = incomingByNode.get(node.id) || [], joinCount = incoming.reduce((count, edge) => count + Number(!['from', 'filter', 'recursive'].includes(edge.kind)), 0), columnHint = node.columns ? `${node.columns} columns` : node.kind === 'source' ? 'Source relation' : node.kind === 'subquery' ? 'Nested SELECT' : 'Referenced model'; return <button key={node.id} className={`flow-node kind-${node.kind} ${node.isRecursive ? 'is-recursive' : ''} ${selected === node.id ? 'is-selected' : ''} ${multiSelected.has(node.id) ? 'is-multi-selected' : ''} ${matches(node.id) ? '' : 'is-muted'}`} style={{ left: node.x, top: node.y }} onMouseDown={(event) => startNodeDrag(event, node)} onClick={(event) => { if (justDraggedNode.current) { justDraggedNode.current = false; return; } if (event.metaKey || event.ctrlKey) { if (selected) onSelect(''); setMultiSelected((prev) => { const next = new Set(prev); if (next.has(node.id)) next.delete(node.id); else next.add(node.id); return next; }); } else { setMultiSelected(new Set([node.id])); onSelect(node.id); } }}><span className="node-top"><i className={`node-icon ${node.isRecursive ? 'recursive' : node.kind}`}>{node.isRecursive ? '↻' : node.kind === 'output' ? '✓' : node.kind === 'cte' ? 'C' : node.kind === 'subquery' ? 'S' : '▦'}</i><span>{kindLabel[node.kind]}</span></span><strong title={node.label}>{node.label}</strong><span className="node-meta">{columnHint}{joinCount > 0 && <em>{joinCount} joins</em>}</span>{node.joinFields.length > 0 && <span className="node-join-fields" title={node.joinFields.join(' · ')}>⋈ {node.joinFields.slice(0, 2).join(' · ')}{node.joinFields.length > 2 ? ` +${node.joinFields.length - 2}` : ''}</span>}<i className="port port-in" /><i className="port port-out" /></button>; })}
+        {positionedNodes.map((node) => { const incoming = incomingByNode.get(node.id) || [], joinCount = incoming.reduce((count, edge) => count + Number(!['from', 'filter', 'recursive'].includes(edge.kind)), 0), columnHint = node.columns ? `${node.columns} columns` : node.kind === 'source' ? 'Source relation' : node.kind === 'subquery' ? 'Nested SELECT' : 'Referenced model'; const traceDirection = node.id === selected ? 'is-impact-focus' : upstreamTrace.has(node.id) && downstreamTrace.has(node.id) ? 'is-impact-both' : upstreamTrace.has(node.id) ? 'is-impact-upstream' : downstreamTrace.has(node.id) ? 'is-impact-downstream' : ''; return <button key={node.id} className={`flow-node kind-${node.kind} ${node.isRecursive ? 'is-recursive' : ''} ${selected === node.id ? 'is-selected' : ''} ${multiSelected.has(node.id) ? 'is-multi-selected' : ''} ${matches(node.id) ? '' : 'is-muted'} ${traceDirection} ${traceActive && !tracedNodes.has(node.id) ? 'trace-muted' : ''}`} style={{ left: node.x, top: node.y }} onMouseDown={(event) => startNodeDrag(event, node)} onClick={(event) => { if (justDraggedNode.current) { justDraggedNode.current = false; return; } if (event.metaKey || event.ctrlKey) { if (selected) onSelect(''); setMultiSelected((prev) => { const next = new Set(prev); if (next.has(node.id)) next.delete(node.id); else next.add(node.id); return next; }); } else { setMultiSelected(new Set([node.id])); onSelect(node.id); } }}><span className="node-top"><i className={`node-icon ${node.isRecursive ? 'recursive' : node.kind}`}>{node.isRecursive ? '↻' : node.kind === 'output' ? '✓' : node.kind === 'cte' ? 'C' : node.kind === 'subquery' ? 'S' : '▦'}</i><span>{kindLabel[node.kind]}</span></span><strong title={node.label}>{node.label}</strong><span className="node-meta">{columnHint}{joinCount > 0 && <em>{joinCount} joins</em>}</span>{node.joinFields.length > 0 && <span className="node-join-fields" title={node.joinFields.join(' · ')}>⋈ {node.joinFields.slice(0, 2).join(' · ')}{node.joinFields.length > 2 ? ` +${node.joinFields.length - 2}` : ''}</span>}<i className="port port-in" /><i className="port port-out" /></button>; })}
       </div>
       <div className="zoom-controls"><button onClick={() => scheduleViewport({ ...viewportRef.current, zoom: Math.min(1.3, viewportRef.current.zoom + .1) })} aria-label="Zoom in">+</button><span>{Math.round(viewport.zoom * 100)}%</span><button onClick={() => scheduleViewport({ ...viewportRef.current, zoom: Math.max(.45, viewportRef.current.zoom - .1) })} aria-label="Zoom out">−</button><button onClick={() => { if (Object.keys(nodePositionsRef.current).length > 0) { setUndoStack((prev) => [...prev.slice(-30), { ...nodePositionsRef.current }]); setRedoStack([]); } setNodePositions({}); scheduleViewport({ zoom: defaultZoom, offset: { x: 18, y: 6 } }); }} aria-label="Reset view">⌖</button></div>
       <button className={`legend-corner-button ${showLegend ? 'active' : ''}`} onClick={() => setShowLegend((open) => !open)} aria-expanded={showLegend} aria-label="Toggle graph legend">Legend <span>{showLegend ? '×' : '?'}</span></button>
@@ -1190,15 +929,7 @@ const SelectedOutputColumns = memo(function SelectedOutputColumns({ node }: { no
 });
 
 function ProductGuide({ activeSection, onClose }: { activeSection: string | null; onClose: () => void }) {
-  const [activeTab, setActiveTab] = useState('overview');
-  
-  useEffect(() => {
-    if (activeSection) {
-      if (activeSection === 'overview') setActiveTab('overview');
-      else if (activeSection === 'features') setActiveTab('features');
-      else if (activeSection === 'workflow') setActiveTab('workflow');
-    }
-  }, [activeSection]);
+  const [activeTab, setActiveTab] = useState(activeSection === 'features' ? 'features' : activeSection === 'workflow' ? 'workflow' : 'overview');
 
   const open = activeSection !== null;
 
@@ -1296,7 +1027,7 @@ function ProductGuide({ activeSection, onClose }: { activeSection: string | null
               </li>
               <li>
                 <strong>2. Visualize</strong>
-                <span>Click the "Visualize" button or press <code>Cmd/Ctrl + Enter</code> to generate the dependency graph.</span>
+                <span>Click the &quot;Visualize&quot; button or press <code>Cmd/Ctrl + Enter</code> to generate the dependency graph.</span>
               </li>
               <li>
                 <strong>3. Explore & Organize</strong>
@@ -1352,12 +1083,6 @@ export default function Home() {
   const [leftWidth, setLeftWidth] = useState(388);
   const [rightWidth, setRightWidth] = useState(306);
   const [resizing, setResizing] = useState<'left' | 'right' | null>(null);
-  const editorExtensions = useMemo(
-    () => darkMode
-      ? [...sqlEditorExtensions, sqlEditorDarkTheme, syntaxHighlighting(sqlEditorDarkHighlight)]
-      : sqlEditorExtensions,
-    [darkMode],
-  );
   const result = useMemo(() => parseSql(parsedSql), [parsedSql]);
   const selectedNode = useMemo(() => result.nodes.find((node) => node.id === selected), [result.nodes, selected]);
   const groupNodes = useMemo(() => Array.from(multiSelected).map(id => result.nodes.find(n => n.id === id)).filter(Boolean) as FlowNode[], [multiSelected, result.nodes]);
@@ -1366,8 +1091,8 @@ export default function Home() {
     setSelected(id);
   }, []);
   useEffect(() => {
-    if (selected || multiSelected.size > 0) setShowInspector(true);
-    else setShowInspector(false);
+    const frame = window.requestAnimationFrame(() => setShowInspector(Boolean(selected || multiSelected.size)));
+    return () => window.cancelAnimationFrame(frame);
   }, [selected, multiSelected.size]);
   useEffect(() => {
     const frame = window.requestAnimationFrame(() => {
@@ -1436,10 +1161,10 @@ export default function Home() {
   return <main id="workspace" className={`app-shell ${darkMode ? 'theme-dark' : ''}`}>
     <header className="topbar"><a className="brand" href="#workspace" aria-label="Return to the QLineage workspace"><span className="brand-mark"><i /><i /><i /></span><strong>QLineage</strong></a><nav className="main-nav" aria-label="Product information"><a href="#overview" onClick={openGuide('overview')}>Overview</a><a href="#features" onClick={openGuide('features')}>Features</a><a href="#workflow" onClick={openGuide('workflow')}>How it works</a></nav><div className="header-actions"><label className="search"><span>⌕</span><input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Find a node…" aria-label="Find a lineage node" /></label><button className="theme-toggle" onClick={shareWorkspace} aria-label="Share QLineage" title="Share QLineage"><span aria-hidden="true">↗</span></button><button className="theme-toggle" onClick={toggleDarkMode} aria-label={darkMode ? 'Use light mode' : 'Use dark mode'} title={darkMode ? 'Light mode' : 'Dark mode'} aria-pressed={darkMode}><span aria-hidden="true">{darkMode ? '☀' : '☾'}</span></button></div></header>
     <div className={`workspace ${showEditor ? '' : 'editor-hidden'} ${showInspector ? '' : 'inspector-hidden'} ${resizing ? 'is-resizing' : ''}`} style={{ gridTemplateColumns: `${showEditor ? leftWidth : 0}px minmax(0, 1fr) ${showInspector ? rightWidth : 0}px` }} onMouseMove={resizeSidebar} onMouseUp={() => setResizing(null)} onMouseLeave={() => setResizing(null)}>
-      <aside className="editor-panel"><div className="panel-head"><div><span className="eyebrow">QUERY INPUT</span><h1>SQL Lineage Workspace</h1></div><button className="sidebar-icon-button" onClick={() => setShowEditor(false)} aria-label="Hide SQL editor" title="Hide SQL editor"><span aria-hidden="true">⇤</span></button></div><div className="code-wrap"><CodeMirror value={sql} width="100%" height="100%" extensions={editorExtensions} basicSetup={{ lineNumbers: true, highlightActiveLine: true, bracketMatching: true, closeBrackets: true, autocompletion: true, foldGutter: true }} onChange={(value) => { setSql(value); if (validationErrors.length) setValidationErrors([]); }} /></div>{validationErrors.length > 0 && <div className="validation-errors" role="alert"><strong>Invalid SQL</strong>{validationErrors.map((error) => <p key={error}>• {error}</p>)}</div>}<div className="editor-footer"><label className="upload-button">Import Query<input type="file" accept=".sql" onChange={upload} /></label><button className={`run-button ${validationErrors.length ? 'has-errors' : ''}`} onClick={visualize} title="Visualize (Cmd/Ctrl + Enter)" aria-keyshortcuts="Meta+Enter Control+Enter">Visualize</button></div></aside>
+      <SqlEditor value={sql} darkMode={darkMode} validationErrors={validationErrors} onChange={(value) => { setSql(value); if (validationErrors.length) setValidationErrors([]); }} onUpload={upload} onVisualize={visualize} onHide={() => setShowEditor(false)} />
       {showEditor && <div className="sidebar-resizer left" style={{ left: leftWidth - 3 }} onMouseDown={() => setResizing('left')} role="separator" aria-label="Resize SQL editor" />}
       {!showEditor && <button className="open-editor sidebar-edge-icon" onClick={() => { setShowEditor(true); if (window.matchMedia('(max-width: 860px)').matches) setShowInspector(false); }} aria-label="Show SQL editor" title="Show SQL editor"><span aria-hidden="true">⇥</span></button>}
-      <Canvas result={result} selected={selectedNode?.id || ''} onSelect={handleSelectNode} multiSelected={multiSelected} setMultiSelected={setMultiSelected} visualizeCount={visualizeCount} query={query} />
+      <Canvas key={visualizeCount} result={result} selected={selectedNode?.id || ''} onSelect={handleSelectNode} multiSelected={multiSelected} setMultiSelected={setMultiSelected} query={query} />
       {showInspector && <div className="sidebar-resizer right" style={{ right: rightWidth - 3 }} onMouseDown={() => setResizing('right')} role="separator" aria-label="Resize inspector" />}
       {!showInspector && <button className="open-inspector sidebar-edge-icon" onClick={() => { setShowInspector(true); if (window.matchMedia('(max-width: 860px)').matches) setShowEditor(false); }} aria-label="Show inspector" title="Show inspector"><span aria-hidden="true">⇤</span></button>}
       {showInspector && <aside className="inspector-panel">
@@ -1485,6 +1210,6 @@ export default function Home() {
         )}
         <footer className="inspector-footer"><span><i />{result.cteCount} CTEs</span>{result.recursiveCount > 0 && <span><i className="recursive" />{result.recursiveCount} recursive</span>}<span><i />{result.joinCount} joins</span><span><i />{result.nodes.filter((n) => n.kind === 'source' || n.kind === 'model').length} sources</span></footer>
       </aside>}
-    </div><ProductGuide activeSection={guideTab} onClose={() => setGuideTab(null)} />{notice && <div className="toast"><span>✓</span>{notice}</div>}
+    </div><ProductGuide key={guideTab || 'closed'} activeSection={guideTab} onClose={() => setGuideTab(null)} />{notice && <div className="toast"><span>✓</span>{notice}</div>}
   </main>;
 }
