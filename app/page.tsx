@@ -4,7 +4,9 @@ import { ChangeEvent, MouseEvent as ReactMouseEvent, WheelEvent as ReactWheelEve
 import { SqlEditor } from './components/SqlEditor';
 import { traceDependencies } from './lib/graph';
 import { breakableIdentifier, kindLabel } from './lib/lineage-types';
+import { downloadWorkspaceBackup, loadWorkspace, parseWorkspaceSnapshot, saveWorkspace } from './lib/workspace-storage';
 import type { ColumnInfo, FlowEdge, FlowNode, JoinKind, NodeKind, ParseResult } from './lib/lineage-types';
+import type { WorkspaceLayout, WorkspaceSnapshot } from './lib/workspace-storage';
 
 
 function cleanName(value: string) { return value.replace(/["'`]/g, '').trim(); }
@@ -612,18 +614,26 @@ async function exportLineage(nodes: FlowNode[], edges: FlowEdge[], width: number
   if (blob) downloadBlob(blob, format);
 }
 
-const Canvas = memo(function Canvas({ result, selected, onSelect, multiSelected, setMultiSelected, query }: { result: ParseResult; selected: string; onSelect: (id: string) => void; multiSelected: Set<string>; setMultiSelected: React.Dispatch<React.SetStateAction<Set<string>>>; query: string }) {
-  const defaultZoom = typeof window !== 'undefined' ? (window.innerWidth <= 480 ? 0.55 : window.innerWidth <= 860 ? 0.65 : window.innerWidth <= 1024 ? 0.72 : 0.78) : 0.78;
-  const [viewport, setViewport] = useState({ zoom: defaultZoom, offset: { x: 18, y: 6 } });
+const Canvas = memo(function Canvas({ result, selected, onSelect, multiSelected, setMultiSelected, query, initialLayout, onLayoutChange, onExportWorkspace }: { result: ParseResult; selected: string; onSelect: (id: string) => void; multiSelected: Set<string>; setMultiSelected: React.Dispatch<React.SetStateAction<Set<string>>>; query: string; initialLayout: WorkspaceLayout | null; onLayoutChange: (layout: WorkspaceLayout) => void; onExportWorkspace: () => void }) {
+  const defaultZoom = 0.78;
+  const [viewport, setViewport] = useState(() => initialLayout?.viewport || { zoom: defaultZoom, offset: { x: 18, y: 6 } });
   const [showLegend, setShowLegend] = useState(false);
   const [showExportMenu, setShowExportMenu] = useState(false);
   const [impactTrace, setImpactTrace] = useState(false);
   const [hoveredEdge, setHoveredEdge] = useState<string | null>(null);
-  const [nodePositions, setNodePositions] = useState<Record<string, { x: number; y: number }>>({});
+  const [nodePositions, setNodePositions] = useState<Record<string, { x: number; y: number }>>(() => initialLayout?.nodePositions || {});
   const nodePositionsRef = useRef(nodePositions);
   useEffect(() => {
     nodePositionsRef.current = nodePositions;
   }, [nodePositions]);
+  useEffect(() => {
+    if (initialLayout) return;
+    const frame = window.requestAnimationFrame(() => {
+      const zoom = window.innerWidth <= 480 ? 0.55 : window.innerWidth <= 860 ? 0.65 : window.innerWidth <= 1024 ? 0.72 : defaultZoom;
+      setViewport((current) => ({ ...current, zoom }));
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [initialLayout]);
 
   const [undoStack, setUndoStack] = useState<Record<string, { x: number; y: number }>[]>([]);
   const [redoStack, setRedoStack] = useState<Record<string, { x: number; y: number }>[]>([]);
@@ -640,6 +650,10 @@ const Canvas = memo(function Canvas({ result, selected, onSelect, multiSelected,
   const marqueeRef = useRef<{ x1: number; y1: number; x2: number; y2: number } | null>(null);
   const groupDragOrigins = useRef<Map<string, { x: number; y: number }> | null>(null);
   const pendingGroupMove = useRef<Record<string, { x: number; y: number }> | null>(null);
+  useEffect(() => {
+    viewportRef.current = viewport;
+    onLayoutChange({ viewport, nodePositions });
+  }, [nodePositions, onLayoutChange, viewport]);
 
   const handleUndo = useCallback(() => {
     setUndoStack((prevUndo) => {
@@ -875,6 +889,7 @@ const Canvas = memo(function Canvas({ result, selected, onSelect, multiSelected,
         <button className="history-button" onClick={handleUndo} disabled={undoStack.length === 0} title="Undo node move (Ctrl+Z / Cmd+Z)" aria-label="Undo node move"><span aria-hidden="true">↺</span> Undo</button>
         <button className="history-button" onClick={handleRedo} disabled={redoStack.length === 0} title="Redo node move (Ctrl+Y / Cmd+Shift+Z)" aria-label="Redo node move"><span aria-hidden="true">↻</span> Redo</button>
         <button className={`history-button impact-button ${traceActive ? 'active' : ''}`} onClick={() => setImpactTrace((active) => !active)} disabled={!selected} title={selected ? 'Highlight every upstream and downstream dependency' : 'Select one node to trace its impact'} aria-pressed={traceActive}><span aria-hidden="true">◎</span> Trace</button>
+        <button className="history-button backup-button" onClick={onExportWorkspace} title="Download this workspace as a JSON backup"><span aria-hidden="true">↓</span> Backup</button>
       </div>
       <div className="export-actions"><button className="export-button" onClick={() => setShowExportMenu((open) => !open)} aria-expanded={showExportMenu}>Export <b aria-hidden="true">⌄</b></button>{showExportMenu && <div className="export-menu" role="menu"><button role="menuitem" onClick={() => { setShowExportMenu(false); void exportLineage(positionedNodes, result.edges, maxX, maxY, 'svg'); }}>SVG</button><button role="menuitem" onClick={() => { setShowExportMenu(false); void exportLineage(positionedNodes, result.edges, maxX, maxY, 'png'); }}>PNG</button><button role="menuitem" onClick={() => { setShowExportMenu(false); void exportLineage(positionedNodes, result.edges, maxX, maxY, 'jpg'); }}>JPG</button></div>}</div>
     </div>
@@ -892,7 +907,7 @@ const Canvas = memo(function Canvas({ result, selected, onSelect, multiSelected,
         {marquee && <div className="marquee-selection" style={{ left: Math.min(marquee.x1, marquee.x2), top: Math.min(marquee.y1, marquee.y2), width: Math.abs(marquee.x2 - marquee.x1), height: Math.abs(marquee.y2 - marquee.y1) }} />}
         {positionedNodes.map((node) => { const incoming = incomingByNode.get(node.id) || [], joinCount = incoming.reduce((count, edge) => count + Number(!['from', 'filter', 'recursive'].includes(edge.kind)), 0), columnHint = node.columns ? `${node.columns} columns` : node.kind === 'source' ? 'Source relation' : node.kind === 'subquery' ? 'Nested SELECT' : 'Referenced model'; const traceDirection = node.id === selected ? 'is-impact-focus' : upstreamTrace.has(node.id) && downstreamTrace.has(node.id) ? 'is-impact-both' : upstreamTrace.has(node.id) ? 'is-impact-upstream' : downstreamTrace.has(node.id) ? 'is-impact-downstream' : ''; return <button key={node.id} className={`flow-node kind-${node.kind} ${node.isRecursive ? 'is-recursive' : ''} ${selected === node.id ? 'is-selected' : ''} ${multiSelected.has(node.id) ? 'is-multi-selected' : ''} ${matches(node.id) ? '' : 'is-muted'} ${traceDirection} ${traceActive && !tracedNodes.has(node.id) ? 'trace-muted' : ''}`} style={{ left: node.x, top: node.y }} onMouseDown={(event) => startNodeDrag(event, node)} onClick={(event) => { if (justDraggedNode.current) { justDraggedNode.current = false; return; } if (event.metaKey || event.ctrlKey) { if (selected) onSelect(''); setMultiSelected((prev) => { const next = new Set(prev); if (next.has(node.id)) next.delete(node.id); else next.add(node.id); return next; }); } else { setMultiSelected(new Set([node.id])); onSelect(node.id); } }}><span className="node-top"><i className={`node-icon ${node.isRecursive ? 'recursive' : node.kind}`}>{node.isRecursive ? '↻' : node.kind === 'output' ? '✓' : node.kind === 'cte' ? 'C' : node.kind === 'subquery' ? 'S' : '▦'}</i><span>{kindLabel[node.kind]}</span></span><strong title={node.label}>{node.label}</strong><span className="node-meta">{columnHint}{joinCount > 0 && <em>{joinCount} joins</em>}</span>{node.joinFields.length > 0 && <span className="node-join-fields" title={node.joinFields.join(' · ')}>⋈ {node.joinFields.slice(0, 2).join(' · ')}{node.joinFields.length > 2 ? ` +${node.joinFields.length - 2}` : ''}</span>}<i className="port port-in" /><i className="port port-out" /></button>; })}
       </div>
-      <div className="zoom-controls"><button onClick={() => scheduleViewport({ ...viewportRef.current, zoom: Math.min(1.3, viewportRef.current.zoom + .1) })} aria-label="Zoom in">+</button><span>{Math.round(viewport.zoom * 100)}%</span><button onClick={() => scheduleViewport({ ...viewportRef.current, zoom: Math.max(.45, viewportRef.current.zoom - .1) })} aria-label="Zoom out">−</button><button onClick={() => { if (Object.keys(nodePositionsRef.current).length > 0) { setUndoStack((prev) => [...prev.slice(-30), { ...nodePositionsRef.current }]); setRedoStack([]); } setNodePositions({}); scheduleViewport({ zoom: defaultZoom, offset: { x: 18, y: 6 } }); }} aria-label="Reset view">⌖</button></div>
+      <div className="zoom-controls"><button onClick={() => scheduleViewport({ ...viewportRef.current, zoom: Math.min(1.3, viewportRef.current.zoom + .1) })} aria-label="Zoom in">+</button><span>{Math.round(viewport.zoom * 100)}%</span><button onClick={() => scheduleViewport({ ...viewportRef.current, zoom: Math.max(.45, viewportRef.current.zoom - .1) })} aria-label="Zoom out">−</button><button onClick={() => { if (Object.keys(nodePositionsRef.current).length > 0) { setUndoStack((prev) => [...prev.slice(-30), { ...nodePositionsRef.current }]); setRedoStack([]); } const zoom = window.innerWidth <= 480 ? 0.55 : window.innerWidth <= 860 ? 0.65 : window.innerWidth <= 1024 ? 0.72 : defaultZoom; setNodePositions({}); scheduleViewport({ zoom, offset: { x: 18, y: 6 } }); }} aria-label="Reset view">⌖</button></div>
       <button className={`legend-corner-button ${showLegend ? 'active' : ''}`} onClick={() => setShowLegend((open) => !open)} aria-expanded={showLegend} aria-label="Toggle graph legend">Legend <span>{showLegend ? '×' : '?'}</span></button>
     </div>
   </section>;
@@ -1083,12 +1098,18 @@ export default function Home() {
   const [leftWidth, setLeftWidth] = useState(388);
   const [rightWidth, setRightWidth] = useState(306);
   const [resizing, setResizing] = useState<'left' | 'right' | null>(null);
+  const [jumpRequest, setJumpRequest] = useState<{ node: FlowNode; requestId: number } | null>(null);
+  const [workspaceLayout, setWorkspaceLayout] = useState<WorkspaceLayout | null>(null);
+  const [workspaceLoaded, setWorkspaceLoaded] = useState(false);
   const result = useMemo(() => parseSql(parsedSql), [parsedSql]);
   const selectedNode = useMemo(() => result.nodes.find((node) => node.id === selected), [result.nodes, selected]);
   const groupNodes = useMemo(() => Array.from(multiSelected).map(id => result.nodes.find(n => n.id === id)).filter(Boolean) as FlowNode[], [multiSelected, result.nodes]);
   const { incoming, outgoing } = useMemo(() => ({ incoming: result.edges.filter((edge) => edge.to === selectedNode?.id), outgoing: result.edges.filter((edge) => edge.from === selectedNode?.id) }), [result.edges, selectedNode?.id]);
   const handleSelectNode = useCallback((id: string) => {
     setSelected(id);
+  }, []);
+  const updateWorkspaceLayout = useCallback((layout: WorkspaceLayout) => {
+    setWorkspaceLayout(layout);
   }, []);
   useEffect(() => {
     const frame = window.requestAnimationFrame(() => setShowInspector(Boolean(selected || multiSelected.size)));
@@ -1101,6 +1122,38 @@ export default function Home() {
     });
     return () => window.cancelAnimationFrame(frame);
   }, []);
+  useEffect(() => {
+    let active = true;
+    void loadWorkspace()
+      .then((snapshot) => {
+        if (!active) return;
+        if (snapshot) {
+          setSql(snapshot.sql);
+          setParsedSql(snapshot.parsedSql);
+          setWorkspaceLayout(snapshot.layout);
+          setVisualizeCount((count) => count + 1);
+          if (snapshot.parsedSql) {
+            setSelected('FINAL OUTPUT');
+            setShowInspector(true);
+          }
+          setNotice('Previous workspace restored');
+          setTimeout(() => setNotice(''), 2400);
+        }
+        setWorkspaceLoaded(true);
+      })
+      .catch(() => {
+        if (active) setWorkspaceLoaded(true);
+      });
+    return () => { active = false; };
+  }, []);
+  useEffect(() => {
+    if (!workspaceLoaded) return;
+    const timer = window.setTimeout(() => {
+      const snapshot: WorkspaceSnapshot = { version: 1, sql, parsedSql, layout: workspaceLayout, savedAt: Date.now() };
+      void saveWorkspace(snapshot);
+    }, 450);
+    return () => window.clearTimeout(timer);
+  }, [parsedSql, sql, workspaceLayout, workspaceLoaded]);
   useEffect(() => {
     const compactLayout = window.matchMedia('(max-width: 860px)');
     const tabletLayout = window.matchMedia('(max-width: 1024px)');
@@ -1145,7 +1198,7 @@ export default function Home() {
       setTimeout(() => setNotice(''), 2400);
     }
   };
-  const visualize = useCallback(() => { const errors = validateSql(sql); setValidationErrors(errors); if (errors.length) { setNotice('Fix the SQL errors before visualizing'); return; } setParsedSql(sql); setVisualizeCount((c) => c + 1); setSelected('FINAL OUTPUT'); if (window.matchMedia('(max-width: 860px)').matches) setShowEditor(false); setShowInspector(true); setNotice('Lineage rebuilt'); }, [sql]);
+  const visualize = useCallback(() => { const errors = validateSql(sql); setValidationErrors(errors); if (errors.length) { setNotice('Fix the SQL errors before visualizing'); return; } setWorkspaceLayout(null); setParsedSql(sql); setVisualizeCount((c) => c + 1); setSelected('FINAL OUTPUT'); if (window.matchMedia('(max-width: 860px)').matches) setShowEditor(false); setShowInspector(true); setNotice('Lineage rebuilt'); }, [sql]);
   useEffect(() => {
   const handleShortcut = (event: KeyboardEvent) => {
     if (event.isComposing || (!event.metaKey && !event.ctrlKey) || event.key !== 'Enter') return;
@@ -1156,21 +1209,26 @@ export default function Home() {
     window.addEventListener('keydown', handleShortcut, true);
     return () => window.removeEventListener('keydown', handleShortcut, true);
   }, [visualize]);
-  const upload = async (event: ChangeEvent<HTMLInputElement>) => { const file = event.target.files?.[0]; if (!file) return; const text = await file.text(); setSql(text); const errors = validateSql(text); setValidationErrors(errors); if (!errors.length) { setParsedSql(text); setVisualizeCount((c) => c + 1); setSelected('FINAL OUTPUT'); setShowInspector(true); } setNotice(errors.length ? `${file.name}: SQL needs attention` : `${file.name} loaded`); setTimeout(() => setNotice(''), 2400); };
+  const upload = async (event: ChangeEvent<HTMLInputElement>) => { const file = event.target.files?.[0]; if (!file) return; const text = await file.text(); if (file.name.toLowerCase().endsWith('.json')) { const snapshot = parseWorkspaceSnapshot(text); if (!snapshot) { setNotice(`${file.name}: invalid workspace backup`); setTimeout(() => setNotice(''), 2400); return; } setSql(snapshot.sql); setParsedSql(snapshot.parsedSql); setWorkspaceLayout(snapshot.layout); setVisualizeCount((count) => count + 1); setSelected(snapshot.parsedSql ? 'FINAL OUTPUT' : ''); setShowInspector(Boolean(snapshot.parsedSql)); setNotice(`${file.name} restored`); setTimeout(() => setNotice(''), 2400); event.target.value = ''; return; } setSql(text); const errors = validateSql(text); setValidationErrors(errors); if (!errors.length) { setWorkspaceLayout(null); setParsedSql(text); setVisualizeCount((c) => c + 1); setSelected('FINAL OUTPUT'); setShowInspector(true); } setNotice(errors.length ? `${file.name}: SQL needs attention` : `${file.name} loaded`); setTimeout(() => setNotice(''), 2400); event.target.value = ''; };
   const resizeSidebar = (event: ReactMouseEvent<HTMLDivElement>) => { if (!resizing) return; if (resizing === 'left') setLeftWidth(Math.max(260, Math.min(620, event.clientX))); else setRightWidth(Math.max(260, Math.min(520, window.innerWidth - event.clientX))); };
+  const jumpToSql = (node: FlowNode) => {
+    setJumpRequest((request) => ({ node, requestId: (request?.requestId || 0) + 1 }));
+    setShowEditor(true);
+    if (window.matchMedia('(max-width: 860px)').matches) setShowInspector(false);
+  };
   return <main id="workspace" className={`app-shell ${darkMode ? 'theme-dark' : ''}`}>
     <header className="topbar"><a className="brand" href="#workspace" aria-label="Return to the QLineage workspace"><span className="brand-mark"><i /><i /><i /></span><strong>QLineage</strong></a><nav className="main-nav" aria-label="Product information"><a href="#overview" onClick={openGuide('overview')}>Overview</a><a href="#features" onClick={openGuide('features')}>Features</a><a href="#workflow" onClick={openGuide('workflow')}>How it works</a></nav><div className="header-actions"><label className="search"><span>⌕</span><input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Find a node…" aria-label="Find a lineage node" /></label><button className="theme-toggle" onClick={shareWorkspace} aria-label="Share QLineage" title="Share QLineage"><span aria-hidden="true">↗</span></button><button className="theme-toggle" onClick={toggleDarkMode} aria-label={darkMode ? 'Use light mode' : 'Use dark mode'} title={darkMode ? 'Light mode' : 'Dark mode'} aria-pressed={darkMode}><span aria-hidden="true">{darkMode ? '☀' : '☾'}</span></button></div></header>
     <div className={`workspace ${showEditor ? '' : 'editor-hidden'} ${showInspector ? '' : 'inspector-hidden'} ${resizing ? 'is-resizing' : ''}`} style={{ gridTemplateColumns: `${showEditor ? leftWidth : 0}px minmax(0, 1fr) ${showInspector ? rightWidth : 0}px` }} onMouseMove={resizeSidebar} onMouseUp={() => setResizing(null)} onMouseLeave={() => setResizing(null)}>
-      <SqlEditor value={sql} darkMode={darkMode} validationErrors={validationErrors} onChange={(value) => { setSql(value); if (validationErrors.length) setValidationErrors([]); }} onUpload={upload} onVisualize={visualize} onHide={() => setShowEditor(false)} />
+      <SqlEditor value={sql} darkMode={darkMode} validationErrors={validationErrors} onChange={(value) => { setSql(value); if (validationErrors.length) setValidationErrors([]); }} onUpload={upload} onVisualize={visualize} onHide={() => setShowEditor(false)} jumpTo={jumpRequest} />
       {showEditor && <div className="sidebar-resizer left" style={{ left: leftWidth - 3 }} onMouseDown={() => setResizing('left')} role="separator" aria-label="Resize SQL editor" />}
       {!showEditor && <button className="open-editor sidebar-edge-icon" onClick={() => { setShowEditor(true); if (window.matchMedia('(max-width: 860px)').matches) setShowInspector(false); }} aria-label="Show SQL editor" title="Show SQL editor"><span aria-hidden="true">⇥</span></button>}
-      <Canvas key={visualizeCount} result={result} selected={selectedNode?.id || ''} onSelect={handleSelectNode} multiSelected={multiSelected} setMultiSelected={setMultiSelected} query={query} />
+      <Canvas key={visualizeCount} result={result} selected={selectedNode?.id || ''} onSelect={handleSelectNode} multiSelected={multiSelected} setMultiSelected={setMultiSelected} query={query} initialLayout={workspaceLayout} onLayoutChange={updateWorkspaceLayout} onExportWorkspace={() => { downloadWorkspaceBackup({ version: 1, sql, parsedSql, layout: workspaceLayout, savedAt: Date.now() }); setNotice('Workspace backup downloaded'); setTimeout(() => setNotice(''), 2400); }} />
       {showInspector && <div className="sidebar-resizer right" style={{ right: rightWidth - 3 }} onMouseDown={() => setResizing('right')} role="separator" aria-label="Resize inspector" />}
       {!showInspector && <button className="open-inspector sidebar-edge-icon" onClick={() => { setShowInspector(true); if (window.matchMedia('(max-width: 860px)').matches) setShowEditor(false); }} aria-label="Show inspector" title="Show inspector"><span aria-hidden="true">⇤</span></button>}
       {showInspector && <aside className="inspector-panel">
         {selectedNode ? (
           <>
-            <div className="inspector-head"><div><span className={`type-chip ${selectedNode.isRecursive ? 'recursive' : selectedNode.kind}`}>{selectedNode.isRecursive ? '↻ RECURSIVE CTE' : kindLabel[selectedNode.kind]}</span><h2>{breakableIdentifier(selectedNode.label)}</h2></div><div className="inspector-actions"><button className="sidebar-icon-button" onClick={() => { handleSelectNode(''); setMultiSelected(new Set()); }} aria-label="Hide inspector" title="Hide inspector"><span aria-hidden="true">⇥</span></button></div></div>
+            <div className="inspector-head"><div><span className={`type-chip ${selectedNode.isRecursive ? 'recursive' : selectedNode.kind}`}>{selectedNode.isRecursive ? '↻ RECURSIVE CTE' : kindLabel[selectedNode.kind]}</span><h2>{breakableIdentifier(selectedNode.label)}</h2></div><div className="inspector-actions"><button className="inspector-jump-button" onClick={() => jumpToSql(selectedNode)} title="Jump to this node in the SQL editor">SQL</button><button className="sidebar-icon-button" onClick={() => { handleSelectNode(''); setMultiSelected(new Set()); }} aria-label="Hide inspector" title="Hide inspector"><span aria-hidden="true">⇥</span></button></div></div>
             <div className={`health-card ${selectedNode.isRecursive ? 'health-recursive' : ''}`}><span className="health-icon">{selectedNode.isRecursive ? '↻' : '✓'}</span><div><strong>{selectedNode.isRecursive ? 'Recursive CTE detected' : 'Parsed successfully'}</strong><small>{selectedNode.isRecursive ? 'This CTE references itself via UNION ALL' : 'No circular dependencies found'}</small></div></div><SelectedOutputColumns node={selectedNode} />
             <section className="inspect-section"><div className="section-title"><h3>OVERVIEW</h3></div><dl><div><dt>Type</dt><dd className={selectedNode.isRecursive ? 'recursive-type-value' : ''}>{selectedNode.isRecursive ? 'Recursive CTE' : kindLabel[selectedNode.kind]}</dd></div><div><dt>Columns</dt><dd>{selectedNode.columns || '—'}</dd></div><div><dt>Upstream</dt><dd>{incoming.filter(e => e.kind !== 'recursive').length}</dd></div><div><dt>Downstream</dt><dd>{outgoing.length}</dd></div>{selectedNode.isRecursive && <div><dt>Pattern</dt><dd className="recursive-type-value">Anchor + Recursive</dd></div>}</dl></section>
             <UpstreamDependencies edges={incoming} nodes={result.nodes} onSelect={(id) => { handleSelectNode(id); setMultiSelected(new Set([id])); }} />

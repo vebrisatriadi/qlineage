@@ -1,11 +1,13 @@
 'use client';
 
+import { useEffect, useRef } from 'react';
 import type { ChangeEvent } from 'react';
 import CodeMirror from '@uiw/react-codemirror';
 import { sql as sqlLanguage } from '@codemirror/lang-sql';
 import { foldService, HighlightStyle, syntaxHighlighting } from '@codemirror/language';
 import { tags } from '@lezer/highlight';
 import { EditorView } from '@codemirror/view';
+import type { FlowNode } from '../lib/lineage-types';
 
 type SqlEditorProps = {
   value: string;
@@ -15,6 +17,7 @@ type SqlEditorProps = {
   onUpload: (event: ChangeEvent<HTMLInputElement>) => void;
   onVisualize: () => void;
   onHide: () => void;
+  jumpTo: { node: Pick<FlowNode, 'kind' | 'label' | 'sql'>; requestId: number } | null;
 };
 
 const lightTheme = EditorView.theme({
@@ -114,12 +117,48 @@ const sqlFoldExtension = foldService.of((state, lineStart, lineEnd) => {
 
 const extensions = [sqlLanguage(), sqlFoldExtension, lightTheme, EditorView.contentAttributes.of({ 'aria-label': 'SQL editor' })];
 
-export function SqlEditor({ value, darkMode, validationErrors, onChange, onUpload, onVisualize, onHide }: SqlEditorProps) {
+function findNodeRange(sql: string, node: Pick<FlowNode, 'kind' | 'label' | 'sql'>) {
+  if (node.kind === 'output') {
+    const selects = [...sql.matchAll(/\bselect\b/gi)];
+    const match = selects.at(-1);
+    return match?.index === undefined ? null : { from: match.index, to: match.index + match[0].length };
+  }
+
+  if (node.kind === 'subquery' && node.sql) {
+    const index = sql.indexOf(node.sql);
+    if (index >= 0) return { from: index, to: index + Math.min(node.sql.length, 96) };
+  }
+
+  const escapedLabel = node.label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const definition = node.kind === 'cte'
+    ? new RegExp('(?:["`])?' + escapedLabel + '(?:["`])?\\s+as\\s*\\(', 'i').exec(sql)
+    : new RegExp(escapedLabel, 'i').exec(sql);
+  if (!definition || definition.index === undefined) return null;
+  return { from: definition.index, to: definition.index + definition[0].length };
+}
+
+export function SqlEditor({ value, darkMode, validationErrors, onChange, onUpload, onVisualize, onHide, jumpTo }: SqlEditorProps) {
+  const editorView = useRef<EditorView | null>(null);
   const editorExtensions = darkMode ? [...extensions, darkTheme, syntaxHighlighting(darkHighlight)] : extensions;
+  useEffect(() => {
+    if (!jumpTo || !editorView.current) return;
+    const frame = window.requestAnimationFrame(() => {
+      const view = editorView.current;
+      if (!view) return;
+      const range = findNodeRange(view.state.doc.toString(), jumpTo.node);
+      if (!range) return;
+      view.dispatch({
+        selection: { anchor: range.from, head: range.to },
+        effects: EditorView.scrollIntoView(range.from, { y: 'center' }),
+      });
+      view.focus();
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [jumpTo]);
   return <aside className="editor-panel">
     <div className="panel-head"><div><span className="eyebrow">QUERY INPUT</span><h1>SQL Lineage Workspace</h1></div><button className="sidebar-icon-button" onClick={onHide} aria-label="Hide SQL editor" title="Hide SQL editor"><span aria-hidden="true">⇤</span></button></div>
-    <div className="code-wrap"><CodeMirror value={value} width="100%" height="100%" extensions={editorExtensions} basicSetup={{ lineNumbers: true, highlightActiveLine: true, bracketMatching: true, closeBrackets: true, autocompletion: true, foldGutter: true }} onChange={onChange} /></div>
+    <div className="code-wrap"><CodeMirror value={value} width="100%" height="100%" extensions={editorExtensions} basicSetup={{ lineNumbers: true, highlightActiveLine: true, bracketMatching: true, closeBrackets: true, autocompletion: true, foldGutter: true }} onCreateEditor={(view) => { editorView.current = view; }} onChange={onChange} /></div>
     {validationErrors.length > 0 && <div className="validation-errors" role="alert"><strong>Invalid SQL</strong>{validationErrors.map((error) => <p key={error}>• {error}</p>)}</div>}
-    <div className="editor-footer"><label className="upload-button">Import Query<input type="file" accept=".sql" onChange={onUpload} /></label><button className={`run-button ${validationErrors.length ? 'has-errors' : ''}`} onClick={onVisualize} title="Visualize (Cmd/Ctrl + Enter)" aria-keyshortcuts="Meta+Enter Control+Enter">Visualize</button></div>
+    <div className="editor-footer"><label className="upload-button">Import file<input type="file" accept=".sql,.json,application/json" onChange={onUpload} /></label><button className={`run-button ${validationErrors.length ? 'has-errors' : ''}`} onClick={onVisualize} title="Visualize (Cmd/Ctrl + Enter)" aria-keyshortcuts="Meta+Enter Control+Enter">Visualize</button></div>
   </aside>;
 }
