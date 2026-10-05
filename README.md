@@ -13,6 +13,7 @@ QLineage turns a SQL query into an interactive lineage graph in the browser. It 
 | `app/lib/graph.ts` | Graph traversal utilities such as upstream and downstream impact tracing. |
 | `app/lib/lineage-comparison.ts` | Pure lineage diff calculation for nodes, relationships, and output columns. |
 | `app/lib/sql-lint.ts` | Pure SQL quality checks, including non-blocking `SELECT *` warnings. |
+| `app/lib/sql-validation.ts` | Token-based client-side validation for query structure, CTEs, clauses, joins, and statement safety. |
 | `app/globals.css` | Workspace layout, graph, inspector, responsive, and theme styles. |
 
 ## Local development
