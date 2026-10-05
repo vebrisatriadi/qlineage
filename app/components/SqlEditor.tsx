@@ -121,12 +121,12 @@ function findNodeRange(sql: string, node: Pick<FlowNode, 'kind' | 'label' | 'sql
   if (node.kind === 'output') {
     const selects = [...sql.matchAll(/\bselect\b/gi)];
     const match = selects.at(-1);
-    return match?.index === undefined ? null : { from: match.index, to: match.index + match[0].length };
+    return match?.index === undefined ? null : { from: match.index, to: selectEnd(sql, match.index) };
   }
 
   if (node.kind === 'subquery' && node.sql) {
     const index = sql.indexOf(node.sql);
-    if (index >= 0) return { from: index, to: index + Math.min(node.sql.length, 96) };
+    if (index >= 0) return { from: index, to: index + node.sql.length };
   }
 
   const escapedLabel = node.label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -134,7 +134,11 @@ function findNodeRange(sql: string, node: Pick<FlowNode, 'kind' | 'label' | 'sql
     ? new RegExp('(?:["`])?' + escapedLabel + '(?:["`])?\\s+as\\s*\\(', 'i').exec(sql)
     : new RegExp(escapedLabel, 'i').exec(sql);
   if (!definition || definition.index === undefined) return null;
-  return { from: definition.index, to: definition.index + definition[0].length };
+  if (node.kind !== 'cte') return { from: definition.index, to: definition.index + definition[0].length };
+
+  const open = definition.index + definition[0].lastIndexOf('(');
+  const close = matchingParen(sql, open);
+  return { from: definition.index, to: close > open ? close + 1 : definition.index + definition[0].length };
 }
 
 export function SqlEditor({ value, darkMode, validationErrors, onChange, onUpload, onVisualize, onHide, jumpTo }: SqlEditorProps) {
