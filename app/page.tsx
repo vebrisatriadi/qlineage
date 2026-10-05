@@ -5,7 +5,6 @@ import { SqlEditor } from './components/SqlEditor';
 import { SqlComparison } from './components/SqlComparison';
 import { traceDependencies } from './lib/graph';
 import { findSelectStarWarnings } from './lib/sql-lint';
-import { validateSql } from './lib/sql-validation';
 import { breakableIdentifier, kindLabel } from './lib/lineage-types';
 import { downloadWorkspaceBackup, loadWorkspace, parseWorkspaceSnapshot, saveWorkspace } from './lib/workspace-storage';
 import type { ColumnInfo, FlowEdge, FlowNode, JoinKind, NodeKind, ParseResult } from './lib/lineage-types';
@@ -13,6 +12,71 @@ import type { WorkspaceLayout, WorkspaceSnapshot } from './lib/workspace-storage
 
 
 function cleanName(value: string) { return value.replace(/["'`]/g, '').trim(); }
+
+function lineNumberAt(sql: string, index: number) { return sql.slice(0, index).split('\n').length; }
+
+function maskDbtTemplate(sql: string) {
+  let output = '';
+  let index = 0;
+  while (index < sql.length) {
+    const opener = sql.slice(index, index + 2);
+    if (opener !== '{{' && opener !== '{%') {
+      output += sql[index];
+      index += 1;
+      continue;
+    }
+
+    const closers = [opener === '{{' ? '}}' : '%}'];
+    let cursor = index + 2;
+    while (cursor < sql.length && closers.length) {
+      const token = sql.slice(cursor, cursor + 2);
+      if (token === '{{' || token === '{%') {
+        closers.push(token === '{{' ? '}}' : '%}');
+        cursor += 2;
+      } else if (token === closers.at(-1)) {
+        closers.pop();
+        cursor += 2;
+      } else {
+        cursor += 1;
+      }
+    }
+    output += sql.slice(index, cursor).replace(/[^\n]/g, ' ');
+    index = cursor;
+  }
+  return output;
+}
+
+function validateSql(sql: string) {
+  const errors: string[] = [];
+  const cleaned = stripSqlComments(maskDbtTemplate(sql));
+  if (!cleaned.trim()) return ['SQL cannot be empty.'];
+  if (!/\bselect\b/i.test(cleaned)) errors.push('No SELECT statement was found.');
+
+  let depth = 0, quote = '';
+  for (let index = 0; index < cleaned.length; index++) {
+    const char = cleaned[index];
+    if ((char === "'" || char === '"') && cleaned[index - 1] !== '\\') quote = quote === char ? '' : quote || char;
+    if (quote) continue;
+    if (char === '(') depth++;
+    if (char === ')') { depth--; if (depth < 0) { errors.push(`Line ${lineNumberAt(cleaned, index)}: unmatched ')' character.`); depth = 0; } }
+  }
+  if (quote) errors.push('Unterminated string literal.');
+  if (depth > 0) errors.push(`${depth} opening parenthesis${depth > 1 ? 'es are' : ' is'} not closed.`);
+
+  const danglingComma = cleaned.match(/\bselect\s*,|,\s*\bfrom\b/i);
+  if (danglingComma && danglingComma.index !== undefined) errors.push(`Line ${lineNumberAt(cleaned, danglingComma.index)}: dangling comma in the SELECT list.`);
+
+  const joinRegex = /\b(?:(natural)\s+)?(?:(left|right|full|inner|cross)\s+)?join\s+[^\s(,]+/gi;
+  let join: RegExpExecArray | null;
+  while ((join = joinRegex.exec(cleaned))) {
+    const tail = cleaned.slice(joinRegex.lastIndex, joinRegex.lastIndex + 420);
+    const clause = tail.split(/\b(?:natural\s+)?(?:left|right|full|inner|cross)?\s*join\b|\bwhere\b|\bgroup\b|\border\b|\bhaving\b|\bqualify\b|\bwindow\b|\bunion\b/i)[0];
+    if (!join[1] && join[2]?.toLowerCase() !== 'cross' && !/\b(on|using)\b/i.test(clause)) errors.push(`Line ${lineNumberAt(cleaned, join.index)}: JOIN requires an ON or USING clause.`);
+  }
+
+  if (/\bwith\b/i.test(cleaned) && !/\bwith\s+(?:recursive\s+)?(?:[\w$.-]+|"[^"]+"|`[^`]+`)(?:\s*\([^)]*\))?\s+as\s+(?:(?:not\s+)?materialized\s+)?\(/i.test(cleaned)) errors.push('A CTE after WITH must use the name AS (...) pattern.');
+  return [...new Set(errors)].slice(0, 5);
+}
 
 function stripSqlComments(sql: string) {
   let output = '';
