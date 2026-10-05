@@ -13,6 +13,7 @@ type SqlEditorProps = {
   value: string;
   darkMode: boolean;
   validationErrors: string[];
+  sqlWarnings: string[];
   onChange: (value: string) => void;
   onUpload: (event: ChangeEvent<HTMLInputElement>) => void;
   onVisualize: () => void;
@@ -142,7 +143,7 @@ function findNodeRange(sql: string, node: Pick<FlowNode, 'kind' | 'label' | 'sql
   return { from: definition.index, to: close > open ? close + 1 : definition.index + definition[0].length };
 }
 
-export function SqlEditor({ value, darkMode, validationErrors, onChange, onUpload, onVisualize, onCompare, onHide, jumpTo }: SqlEditorProps) {
+export function SqlEditor({ value, darkMode, validationErrors, sqlWarnings, onChange, onUpload, onVisualize, onCompare, onHide, jumpTo }: SqlEditorProps) {
   const editorView = useRef<EditorView | null>(null);
   const editorExtensions = darkMode ? [...extensions, darkTheme, syntaxHighlighting(darkHighlight)] : extensions;
   useEffect(() => {
@@ -164,6 +165,7 @@ export function SqlEditor({ value, darkMode, validationErrors, onChange, onUploa
     <div className="panel-head"><div><span className="eyebrow">QUERY INPUT</span><h1>SQL Lineage Workspace</h1></div><div className="editor-head-actions"><button className="compare-button" onClick={onCompare}>Compare</button><button className="sidebar-icon-button" onClick={onHide} aria-label="Hide SQL editor" title="Hide SQL editor"><span aria-hidden="true">⇤</span></button></div></div>
     <div className="code-wrap"><CodeMirror value={value} width="100%" height="100%" extensions={editorExtensions} basicSetup={{ lineNumbers: true, highlightActiveLine: true, bracketMatching: true, closeBrackets: true, autocompletion: true, foldGutter: true }} onCreateEditor={(view) => { editorView.current = view; }} onChange={onChange} /></div>
     {validationErrors.length > 0 && <div className="validation-errors" role="alert"><strong>Invalid SQL</strong>{validationErrors.map((error) => <p key={error}>• {error}</p>)}</div>}
+    {sqlWarnings.length > 0 && <div className="sql-warnings" role="status"><strong>Review wildcard selection</strong>{sqlWarnings.map((warning) => <p key={warning}>• {warning}</p>)}</div>}
     <div className="editor-footer"><label className="upload-button">Import file<input type="file" accept=".sql,.json,application/json" onChange={onUpload} /></label><button className={`run-button ${validationErrors.length ? 'has-errors' : ''}`} onClick={onVisualize} title="Visualize (Cmd/Ctrl + Enter)" aria-keyshortcuts="Meta+Enter Control+Enter">Visualize</button></div>
   </aside>;
 }

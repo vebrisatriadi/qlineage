@@ -4,6 +4,7 @@ import { ChangeEvent, MouseEvent as ReactMouseEvent, WheelEvent as ReactWheelEve
 import { SqlEditor } from './components/SqlEditor';
 import { SqlComparison } from './components/SqlComparison';
 import { traceDependencies } from './lib/graph';
+import { findSelectStarWarnings } from './lib/sql-lint';
 import { breakableIdentifier, kindLabel } from './lib/lineage-types';
 import { downloadWorkspaceBackup, loadWorkspace, parseWorkspaceSnapshot, saveWorkspace } from './lib/workspace-storage';
 import type { ColumnInfo, FlowEdge, FlowNode, JoinKind, NodeKind, ParseResult } from './lib/lineage-types';
@@ -1092,6 +1093,7 @@ export default function Home() {
   const [query, setQuery] = useState('');
   const [notice, setNotice] = useState('');
   const [validationErrors, setValidationErrors] = useState<string[]>([]);
+  const [sqlWarnings, setSqlWarnings] = useState<string[]>([]);
   const [showEditor, setShowEditor] = useState(true);
   const [showInspector, setShowInspector] = useState(false);
   const [showComparison, setShowComparison] = useState(false);
@@ -1131,6 +1133,7 @@ export default function Home() {
         if (!active) return;
         if (snapshot) {
           setSql(snapshot.sql);
+          setSqlWarnings(findSelectStarWarnings(snapshot.sql));
           setParsedSql(snapshot.parsedSql);
           setWorkspaceLayout(snapshot.layout);
           setVisualizeCount((count) => count + 1);
@@ -1200,7 +1203,7 @@ export default function Home() {
       setTimeout(() => setNotice(''), 2400);
     }
   };
-  const visualize = useCallback(() => { const errors = validateSql(sql); setValidationErrors(errors); if (errors.length) { setNotice('Fix the SQL errors before visualizing'); return; } setWorkspaceLayout(null); setParsedSql(sql); setVisualizeCount((c) => c + 1); setSelected('FINAL OUTPUT'); if (window.matchMedia('(max-width: 860px)').matches) setShowEditor(false); setShowInspector(true); setNotice('Lineage rebuilt'); }, [sql]);
+  const visualize = useCallback(() => { const errors = validateSql(sql); setValidationErrors(errors); setSqlWarnings(findSelectStarWarnings(sql)); if (errors.length) { setNotice('Fix the SQL errors before visualizing'); return; } setWorkspaceLayout(null); setParsedSql(sql); setVisualizeCount((c) => c + 1); setSelected('FINAL OUTPUT'); if (window.matchMedia('(max-width: 860px)').matches) setShowEditor(false); setShowInspector(true); setNotice('Lineage rebuilt'); }, [sql]);
   useEffect(() => {
   const handleShortcut = (event: KeyboardEvent) => {
     if (event.isComposing || (!event.metaKey && !event.ctrlKey) || event.key !== 'Enter') return;
@@ -1211,7 +1214,7 @@ export default function Home() {
     window.addEventListener('keydown', handleShortcut, true);
     return () => window.removeEventListener('keydown', handleShortcut, true);
   }, [visualize]);
-  const upload = async (event: ChangeEvent<HTMLInputElement>) => { const file = event.target.files?.[0]; if (!file) return; const text = await file.text(); if (file.name.toLowerCase().endsWith('.json')) { const snapshot = parseWorkspaceSnapshot(text); if (!snapshot) { setNotice(`${file.name}: invalid workspace backup`); setTimeout(() => setNotice(''), 2400); return; } setSql(snapshot.sql); setParsedSql(snapshot.parsedSql); setWorkspaceLayout(snapshot.layout); setVisualizeCount((count) => count + 1); setSelected(snapshot.parsedSql ? 'FINAL OUTPUT' : ''); setShowInspector(Boolean(snapshot.parsedSql)); setNotice(`${file.name} restored`); setTimeout(() => setNotice(''), 2400); event.target.value = ''; return; } setSql(text); const errors = validateSql(text); setValidationErrors(errors); if (!errors.length) { setWorkspaceLayout(null); setParsedSql(text); setVisualizeCount((c) => c + 1); setSelected('FINAL OUTPUT'); setShowInspector(true); } setNotice(errors.length ? `${file.name}: SQL needs attention` : `${file.name} loaded`); setTimeout(() => setNotice(''), 2400); event.target.value = ''; };
+  const upload = async (event: ChangeEvent<HTMLInputElement>) => { const file = event.target.files?.[0]; if (!file) return; const text = await file.text(); if (file.name.toLowerCase().endsWith('.json')) { const snapshot = parseWorkspaceSnapshot(text); if (!snapshot) { setNotice(`${file.name}: invalid workspace backup`); setTimeout(() => setNotice(''), 2400); return; } setSql(snapshot.sql); setSqlWarnings(findSelectStarWarnings(snapshot.sql)); setParsedSql(snapshot.parsedSql); setWorkspaceLayout(snapshot.layout); setVisualizeCount((count) => count + 1); setSelected(snapshot.parsedSql ? 'FINAL OUTPUT' : ''); setShowInspector(Boolean(snapshot.parsedSql)); setNotice(`${file.name} restored`); setTimeout(() => setNotice(''), 2400); event.target.value = ''; return; } setSql(text); setSqlWarnings(findSelectStarWarnings(text)); const errors = validateSql(text); setValidationErrors(errors); if (!errors.length) { setWorkspaceLayout(null); setParsedSql(text); setVisualizeCount((c) => c + 1); setSelected('FINAL OUTPUT'); setShowInspector(true); } setNotice(errors.length ? `${file.name}: SQL needs attention` : `${file.name} loaded`); setTimeout(() => setNotice(''), 2400); event.target.value = ''; };
   const resizeSidebar = (event: ReactMouseEvent<HTMLDivElement>) => { if (!resizing) return; if (resizing === 'left') setLeftWidth(Math.max(260, Math.min(620, event.clientX))); else setRightWidth(Math.max(260, Math.min(520, window.innerWidth - event.clientX))); };
   const jumpToSql = (node: FlowNode) => {
     setJumpRequest((request) => ({ node, requestId: (request?.requestId || 0) + 1 }));
@@ -1221,7 +1224,7 @@ export default function Home() {
   return <main id="workspace" className={`app-shell ${darkMode ? 'theme-dark' : ''}`}>
     <header className="topbar"><a className="brand" href="#workspace" aria-label="Return to the QLineage workspace"><span className="brand-mark"><i /><i /><i /></span><strong>QLineage</strong></a><nav className="main-nav" aria-label="Product information"><a href="#overview" onClick={openGuide('overview')}>Overview</a><a href="#features" onClick={openGuide('features')}>Features</a><a href="#workflow" onClick={openGuide('workflow')}>How it works</a></nav><div className="header-actions"><label className="search"><span>⌕</span><input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Find a node…" aria-label="Find a lineage node" /></label><button className="theme-toggle" onClick={shareWorkspace} aria-label="Share QLineage" title="Share QLineage"><span aria-hidden="true">↗</span></button><button className="theme-toggle" onClick={toggleDarkMode} aria-label={darkMode ? 'Use light mode' : 'Use dark mode'} title={darkMode ? 'Light mode' : 'Dark mode'} aria-pressed={darkMode}><span aria-hidden="true">{darkMode ? '☀' : '☾'}</span></button></div></header>
     <div className={`workspace ${showEditor ? '' : 'editor-hidden'} ${showInspector ? '' : 'inspector-hidden'} ${resizing ? 'is-resizing' : ''}`} style={{ gridTemplateColumns: `${showEditor ? leftWidth : 0}px minmax(0, 1fr) ${showInspector ? rightWidth : 0}px` }} onMouseMove={resizeSidebar} onMouseUp={() => setResizing(null)} onMouseLeave={() => setResizing(null)}>
-      <SqlEditor value={sql} darkMode={darkMode} validationErrors={validationErrors} onChange={(value) => { setSql(value); if (validationErrors.length) setValidationErrors([]); }} onUpload={upload} onVisualize={visualize} onCompare={() => setShowComparison(true)} onHide={() => setShowEditor(false)} jumpTo={jumpRequest} />
+      <SqlEditor value={sql} darkMode={darkMode} validationErrors={validationErrors} sqlWarnings={sqlWarnings} onChange={(value) => { setSql(value); setSqlWarnings(findSelectStarWarnings(value)); if (validationErrors.length) setValidationErrors([]); }} onUpload={upload} onVisualize={visualize} onCompare={() => setShowComparison(true)} onHide={() => setShowEditor(false)} jumpTo={jumpRequest} />
       {showEditor && <div className="sidebar-resizer left" style={{ left: leftWidth - 3 }} onMouseDown={() => setResizing('left')} role="separator" aria-label="Resize SQL editor" />}
       {!showEditor && <button className="open-editor sidebar-edge-icon" onClick={() => { setShowEditor(true); if (window.matchMedia('(max-width: 860px)').matches) setShowInspector(false); }} aria-label="Show SQL editor" title="Show SQL editor"><span aria-hidden="true">⇥</span></button>}
       <Canvas key={visualizeCount} result={result} selected={selectedNode?.id || ''} onSelect={handleSelectNode} onHighlightInSql={jumpToSql} multiSelected={multiSelected} setMultiSelected={setMultiSelected} query={query} initialLayout={workspaceLayout} onLayoutChange={updateWorkspaceLayout} onExportWorkspace={() => { downloadWorkspaceBackup({ version: 1, sql, parsedSql, layout: workspaceLayout, savedAt: Date.now() }); setNotice('Workspace backup downloaded'); setTimeout(() => setNotice(''), 2400); }} />
