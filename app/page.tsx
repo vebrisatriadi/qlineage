@@ -421,7 +421,13 @@ function references(sql: string, subqueries = new Map<string, { label: string; s
 function parseSql(sql: string): ParseResult {
   if (!sql.trim()) return { nodes: [], edges: [], cteCount: 0, joinCount: 0, recursiveCount: 0 };
   const { ctes, finalSql } = extractCtes(sql);
-  const cteNames = new Set(ctes.map((cte) => cte.name.toLowerCase()));
+  const cteOccurrences = new Map<string, number>();
+  const cteEntries = ctes.map((cte) => {
+    const key = cte.name.toLowerCase();
+    const occurrence = (cteOccurrences.get(key) || 0) + 1;
+    cteOccurrences.set(key, occurrence);
+    return { ...cte, id: `cte:${cte.name}:${occurrence}`, label: occurrence > 1 ? `${cte.name} (${occurrence})` : cte.name };
+  });
   const rawEdges: Omit<FlowEdge, 'id'>[] = [];
   const joinConditionsByTarget = new Map<string, { condition: string; joinColumns?: string[] }[]>();
   const external = new Map<string, NodeKind>();
@@ -430,12 +436,12 @@ function parseSql(sql: string): ParseResult {
   const subqueries = new Map<string, { label: string; sql: string }>();
   const recursiveCtes = new Set<string>();
   let subquerySequence = 0;
-  const collect = (body: string, target: string) => {
+  const collect = (body: string, target: string, targetName: string, cteScope: Map<string, string>) => {
     const { masked, definitions } = maskSubqueries(body, () => `__subquery_${subquerySequence++}`);
     definitions.forEach((definition) => {
       subqueries.set(definition.id, { label: definition.label, sql: definition.sql });
       if (definition.type === 'filter') rawEdges.push({ from: definition.id, to: target, kind: 'filter', condition: `${definition.operator.toUpperCase()} (subquery)` });
-      collect(definition.sql, definition.id);
+      collect(definition.sql, definition.id, '', cteScope);
     });
     const scopeRefs = references(masked, subqueries);
     scopeRefs.forEach((ref) => {
@@ -444,23 +450,29 @@ function parseSql(sql: string): ParseResult {
       conditions.push({ condition: ref.condition, joinColumns: ref.joinColumns?.length ? ref.joinColumns : joinColumns(ref.condition) });
       joinConditionsByTarget.set(target, conditions);
     }
-    if (ref.name.toLowerCase() === target.toLowerCase()) {
-      recursiveCtes.add(target.toLowerCase());
-      rawEdges.push({ from: ref.name, to: target, kind: 'recursive', condition: ref.condition, sourceAlias: ref.alias || ref.name.split('.').pop() });
+    if (targetName && ref.name.toLowerCase() === targetName.toLowerCase()) {
+      recursiveCtes.add(target);
+      rawEdges.push({ from: target, to: target, kind: 'recursive', condition: ref.condition, sourceAlias: ref.alias || ref.name.split('.').pop() });
       return;
     }
-    const aliases = aliasesByNode.get(ref.name) || new Set<string>();
+    const sourceId = cteScope.get(ref.name.toLowerCase()) || ref.name;
+    const aliases = aliasesByNode.get(sourceId) || new Set<string>();
     aliases.add(cleanName(ref.alias || ref.name.split('.').pop() || ref.name).toLowerCase());
-    aliasesByNode.set(ref.name, aliases);
-    if (!cteNames.has(ref.name.toLowerCase()) && !subqueries.has(ref.name)) {
-      external.set(ref.name, ref.kind === 'cte' ? 'source' : ref.kind);
+    aliasesByNode.set(sourceId, aliases);
+    if (!cteScope.has(ref.name.toLowerCase()) && !subqueries.has(ref.name)) {
+      external.set(sourceId, ref.kind === 'cte' ? 'source' : ref.kind);
       const fields = referencedColumns(masked, ref, scopeRefs);
-      externalFields.set(ref.name, [...new Map([...(externalFields.get(ref.name) || []), ...fields].map((field) => [field.name, field])).values()]);
+      externalFields.set(sourceId, [...new Map([...(externalFields.get(sourceId) || []), ...fields].map((field) => [field.name, field])).values()]);
     }
-    rawEdges.push({ from: ref.name, to: target, kind: ref.join, condition: ref.condition, joinColumns: ref.joinColumns?.length ? ref.joinColumns : joinColumns(ref.condition), sourceAlias: ref.alias || ref.name.split('.').pop() });
+    rawEdges.push({ from: sourceId, to: target, kind: ref.join, condition: ref.condition, joinColumns: ref.joinColumns?.length ? ref.joinColumns : joinColumns(ref.condition), sourceAlias: ref.alias || ref.name.split('.').pop() });
     });
   };
-  ctes.forEach((cte) => collect(cte.body, cte.name)); collect(finalSql, 'FINAL OUTPUT');
+  const cteScope = new Map<string, string>();
+  cteEntries.forEach((cte) => {
+    collect(cte.body, cte.id, cte.name, new Map(cteScope));
+    cteScope.set(cte.name.toLowerCase(), cte.id);
+  });
+  collect(finalSql, 'FINAL OUTPUT', '', cteScope);
   const parentsByTarget = new Map<string, string[]>();
   rawEdges.forEach((edge) => {
     if (edge.from.toLowerCase() === edge.to.toLowerCase()) return;
@@ -481,7 +493,7 @@ function parseSql(sql: string): ParseResult {
   const all = [
     ...[...external].map(([id, kind]) => { const fields = externalFields.get(id) || []; return { id, label: id, kind, isRecursive: false, sql: '', columns: fields.length, fields, joinFields: [] as string[] }; }),
     ...[...subqueries].map(([id, subquery]) => { const fields = selectFields(subquery.sql); return { id, label: subquery.label, kind: 'subquery' as NodeKind, isRecursive: false, sql: subquery.sql, columns: fields.length, fields, joinFields: [] as string[] }; }),
-    ...ctes.map((cte) => { const fields = selectFields(cte.body); return { id: cte.name, label: cte.name, kind: 'cte' as NodeKind, isRecursive: recursiveCtes.has(cte.name.toLowerCase()), sql: cte.body, columns: fields.length, fields, joinFields: [] as string[] }; }),
+    ...cteEntries.map((cte) => { const fields = selectFields(cte.body); return { id: cte.id, label: cte.label, kind: 'cte' as NodeKind, isRecursive: recursiveCtes.has(cte.id), sql: cte.body, columns: fields.length, fields, joinFields: [] as string[] }; }),
     (() => { const fields = selectFields(finalSql); return { id: 'FINAL OUTPUT', label: 'FINAL OUTPUT', kind: 'output' as NodeKind, isRecursive: false, sql: finalSql, columns: fields.length, fields, joinFields: [] as string[] }; })(),
   ];
   const nonOutputNodes = all.filter((node) => node.id !== 'FINAL OUTPUT');
