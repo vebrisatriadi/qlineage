@@ -131,20 +131,7 @@ function findNodeRange(sql: string, node: Pick<FlowNode, 'kind' | 'label' | 'sql
     if (index >= 0) return { from: index, to: index + node.sql.length };
   }
 
-  if (node.kind === 'cte' && node.sql) {
-    const bodyIndex = sql.indexOf(node.sql);
-    if (bodyIndex >= 0) {
-      const definitions = [...sql.slice(0, bodyIndex).matchAll(/(?:[\w$.-]+|"[^"]+"|`[^`]+`)\s+as\s*\(/gi)];
-      const definition = definitions.at(-1);
-      if (definition?.index !== undefined) {
-        const open = definition.index + definition[0].lastIndexOf('(');
-        const close = matchingParen(sql, open);
-        return { from: definition.index, to: close > open ? close + 1 : definition.index + definition[0].length };
-      }
-    }
-  }
-
-  const escapedLabel = node.label.replace(/\s+\(\d+\)$/, '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const escapedLabel = node.label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const definition = node.kind === 'cte'
     ? new RegExp('(?:["`])?' + escapedLabel + '(?:["`])?\\s+as\\s*\\(', 'i').exec(sql)
     : new RegExp(escapedLabel, 'i').exec(sql);
