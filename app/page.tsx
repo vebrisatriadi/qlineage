@@ -75,6 +75,12 @@ function validateSql(sql: string) {
   }
 
   if (/\bwith\b/i.test(cleaned) && !/\bwith\s+(?:recursive\s+)?(?:[\w$.-]+|"[^"]+"|`[^`]+`)(?:\s*\([^)]*\))?\s+as\s+(?:(?:not\s+)?materialized\s+)?\(/i.test(cleaned)) errors.push('A CTE after WITH must use the name AS (...) pattern.');
+  const declaredCtes = new Set<string>();
+  extractCtes(cleaned).ctes.forEach((cte) => {
+    const name = cte.name.toLowerCase();
+    if (declaredCtes.has(name)) errors.push(`Line ${lineNumberAt(cleaned, cte.start)}: duplicate CTE name \`${cte.name}\`.`);
+    declaredCtes.add(name);
+  });
   return [...new Set(errors)].slice(0, 5);
 }
 
@@ -258,8 +264,8 @@ function selectFields(sql: string): ColumnInfo[] {
 function extractCtes(sql: string) {
   const cleaned = stripSqlComments(sql.replace(/\{%-?[\s\S]*?-?%\}/g, ' ').replace(/\{\{\s*config[\s\S]*?\}\}/gi, ' '));
   const withIndex = cleaned.search(/\bwith\b/i);
-  if (withIndex < 0) return { ctes: [] as { name: string; body: string }[], finalSql: cleaned };
-  const ctes: { name: string; body: string }[] = [];
+  if (withIndex < 0) return { ctes: [] as { name: string; body: string; start: number }[], finalSql: cleaned };
+  const ctes: { name: string; body: string; start: number }[] = [];
   let cursor = withIndex + 4;
   const recursive = cleaned.slice(cursor).match(/^\s*recursive\b/i);
   if (recursive) cursor += recursive[0].length;
@@ -277,7 +283,7 @@ function extractCtes(sql: string) {
       if (char === '(') depth++;
       if (char === ')') depth--;
     }
-    ctes.push({ name, body: cleaned.slice(open + 1, i - 1).trim() });
+    ctes.push({ name, body: cleaned.slice(open + 1, i - 1).trim(), start: cursor });
     cursor = i;
     if (!cleaned.slice(cursor).match(/^\s*,/)) break;
   }
