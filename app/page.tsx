@@ -952,7 +952,7 @@ const SelectedOutputColumns = memo(function SelectedOutputColumns({ node }: { no
 });
 
 function ProductGuide({ activeSection, onClose }: { activeSection: string | null; onClose: () => void }) {
-  const [activeTab, setActiveTab] = useState(activeSection === 'features' ? 'features' : activeSection === 'workflow' ? 'workflow' : 'overview');
+  const [activeTab, setActiveTab] = useState(activeSection === 'features' ? 'features' : activeSection === 'workflow' ? 'workflow' : activeSection === 'contact' ? 'contact' : 'overview');
 
   const open = activeSection !== null;
 
@@ -962,12 +962,13 @@ function ProductGuide({ activeSection, onClose }: { activeSection: string | null
       <div className="guide-header">
         <div>
           <span className="eyebrow">
-            {activeSection === 'overview' ? 'QLINEAGE GUIDE' : activeSection === 'features' ? 'CORE FEATURES' : 'HOW IT WORKS'}
+            {activeSection === 'overview' ? 'QLINEAGE GUIDE' : activeSection === 'features' ? 'CORE FEATURES' : activeSection === 'workflow' ? 'HOW IT WORKS' : 'GET IN TOUCH'}
           </span>
           <h2 id="guide-title">
             {activeSection === 'overview' ? 'Understand complex SQL with visual lineage' : 
              activeSection === 'features' ? 'Explore queries, tables, and dependencies' : 
-             'Turn nested queries into readable graphs'}
+             activeSection === 'workflow' ? 'Turn nested queries into readable graphs' :
+             'Help shape the next version of QLineage'}
           </h2>
         </div>
         <button className="sidebar-icon-button" onClick={onClose} aria-label="Close QLineage guide"><span aria-hidden="true">×</span></button>
@@ -990,6 +991,9 @@ function ProductGuide({ activeSection, onClose }: { activeSection: string | null
             <button className={activeTab === 'faq' ? 'is-active' : ''} onClick={() => setActiveTab('faq')}>Common questions</button>
             <button className={activeTab === 'resources' ? 'is-active' : ''} onClick={() => setActiveTab('resources')}>Learning resources</button>
           </>
+        )}
+        {activeSection === 'contact' && (
+          <button className={activeTab === 'contact' ? 'is-active' : ''} onClick={() => setActiveTab('contact')}>Contact</button>
         )}
       </nav>
       <div className="guide-content">
@@ -1085,6 +1089,14 @@ function ProductGuide({ activeSection, onClose }: { activeSection: string | null
           <section id="resources">
             <h3>Learn the SQL patterns behind the graph</h3>
             <p>For deeper context, read the official <a href="https://docs.getdbt.com/docs/build/sql-models" target="_blank" rel="noreferrer">dbt guide to SQL models</a> or the <a href="https://www.postgresql.org/docs/current/queries-with.html" target="_blank" rel="noreferrer">PostgreSQL guide to WITH queries</a>. These references explain two of the core patterns represented in a lineage graph. QLineage complements those resources by showing how the pieces of a specific query connect, helping reviewers identify unexpected dependencies, risky joins, and transformation stages that deserve closer testing.</p>
+          </section>
+        )}
+        {activeTab === 'contact' && (
+          <section id="contact">
+            <h3>Let&apos;s make QLineage more useful</h3>
+            <p>Have a suggestion, a feature request, feedback from your data team, or a partnership idea? Send it over. I read every message.</p>
+            <a className="contact-email" href="mailto:vebrisatriadi@gmail.com?subject=QLineage%20inquiry">vebrisatriadi@gmail.com <span aria-hidden="true">↗</span></a>
+            <p className="contact-note">Please include a short description of your use case so I can understand the context quickly.</p>
           </section>
         )}
       </div>
@@ -1228,7 +1240,7 @@ export default function Home() {
     if (window.matchMedia('(max-width: 860px)').matches) setShowInspector(false);
   };
   return <main id="workspace" className={`app-shell ${darkMode ? 'theme-dark' : ''}`}>
-    <header className="topbar"><a className="brand" href="#workspace" aria-label="Return to the QLineage workspace"><span className="brand-mark"><i /><i /><i /></span><strong>QLineage</strong></a><nav className="main-nav" aria-label="Product information"><a href="#overview" onClick={openGuide('overview')}>Overview</a><a href="#features" onClick={openGuide('features')}>Features</a><a href="#workflow" onClick={openGuide('workflow')}>How it works</a></nav><div className="header-actions"><label className="search"><span>⌕</span><input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Find a node…" aria-label="Find a lineage node" /></label><button className="theme-toggle" onClick={shareWorkspace} aria-label="Share QLineage" title="Share QLineage"><span aria-hidden="true">↗</span></button><button className="theme-toggle" onClick={toggleDarkMode} aria-label={darkMode ? 'Use light mode' : 'Use dark mode'} title={darkMode ? 'Light mode' : 'Dark mode'} aria-pressed={darkMode}><span aria-hidden="true">{darkMode ? '☀' : '☾'}</span></button></div></header>
+    <header className="topbar"><a className="brand" href="#workspace" aria-label="Return to the QLineage workspace"><span className="brand-mark"><i /><i /><i /></span><strong>QLineage</strong></a><nav className="main-nav" aria-label="Product information"><a href="#overview" onClick={openGuide('overview')}>Overview</a><a href="#features" onClick={openGuide('features')}>Features</a><a href="#workflow" onClick={openGuide('workflow')}>How it works</a><a href="#contact" onClick={openGuide('contact')}>Contact</a></nav><div className="header-actions"><label className="search"><span>⌕</span><input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Find a node…" aria-label="Find a lineage node" /></label><button className="theme-toggle" onClick={shareWorkspace} aria-label="Share QLineage" title="Share QLineage"><span aria-hidden="true">↗</span></button><button className="theme-toggle" onClick={toggleDarkMode} aria-label={darkMode ? 'Use light mode' : 'Use dark mode'} title={darkMode ? 'Light mode' : 'Dark mode'} aria-pressed={darkMode}><span aria-hidden="true">{darkMode ? '☀' : '☾'}</span></button></div></header>
     <div className={`workspace ${showEditor ? '' : 'editor-hidden'} ${showInspector ? '' : 'inspector-hidden'} ${resizing ? 'is-resizing' : ''}`} style={{ gridTemplateColumns: `${showEditor ? leftWidth : 0}px minmax(0, 1fr) ${showInspector ? rightWidth : 0}px` }} onMouseMove={resizeSidebar} onMouseUp={() => setResizing(null)} onMouseLeave={() => setResizing(null)}>
       <SqlEditor value={sql} darkMode={darkMode} validationErrors={validationErrors} sqlWarnings={sqlWarnings} onChange={(value) => { setSql(value); setSqlWarnings(findSelectStarWarnings(value)); if (validationErrors.length) setValidationErrors([]); }} onUpload={upload} onVisualize={visualize} onCompare={() => setShowComparison(true)} onHide={() => setShowEditor(false)} jumpTo={jumpRequest} />
       {showEditor && <div className="sidebar-resizer left" style={{ left: leftWidth - 3 }} onMouseDown={() => setResizing('left')} role="separator" aria-label="Resize SQL editor" />}
