@@ -1,32 +1,125 @@
 # QLineage
 
-QLineage turns a SQL query into an interactive lineage graph in the browser. It does not connect to a warehouse or send the submitted SQL to a server.
+[![Validate](https://github.com/vebrisatriadi/qlineage/actions/workflows/ci.yml/badge.svg)](https://github.com/vebrisatriadi/qlineage/actions/workflows/ci.yml)
+[![Node.js 24 LTS](https://img.shields.io/badge/Node.js-24%20LTS-339933?logo=node.js&logoColor=white)](https://nodejs.org/en/about/previous-releases)
 
-## Project layout
+**A private, browser-based SQL lineage workspace.** Paste a query, inspect its dependency graph, and understand the blast radius of a change without connecting QLineage to a data warehouse.
 
-| Path | Responsibility |
+![QLineage workspace](public/og.png)
+
+## What it does
+
+QLineage turns a SQL statement into an interactive graph of sources, dbt references, CTEs, subqueries, joins, and final output columns. It is designed for reviewing a model, debugging an unexpected metric, or explaining a transformation to another engineer.
+
+| Capability | How it helps |
 | --- | --- |
-| `app/page.tsx` | Workspace state, SQL parsing orchestration, canvas and inspector composition. |
-| `app/components/SqlEditor.tsx` | CodeMirror configuration, SQL input, folding, validation presentation, and import control. |
-| `app/lib/lineage-types.ts` | Shared lineage model types, node labels, and display helpers. |
-| `app/lib/graph.ts` | Graph traversal utilities such as upstream and downstream impact tracing. |
-| `app/globals.css` | Workspace layout, graph, inspector, responsive, and theme styles. |
+| **Interactive lineage graph** | Maps sources, dbt models, CTEs, recursive CTEs, subqueries, joins, and the final output. |
+| **SQL to graph navigation** | Select a node to inspect it and jump directly to its SQL definition. |
+| **Impact tracing** | Highlights the upstream inputs and downstream consumers for the selected node. |
+| **Column context** | Shows projected fields, detected join fields, and expression-based type hints. |
+| **Version comparison** | Compares two SQL versions for node, relationship, and output-column changes. |
+| **SQL guardrails** | Blocks common structural errors, including duplicate CTE names, and flags `SELECT *` as a review warning. |
+| **Workspace recovery** | Saves the latest workspace locally and supports portable JSON backups. |
+| **Shareable output** | Exports the graph as SVG, PNG, or JPG for design docs and pull requests. |
 
-## Local development
+## Privacy and data handling
+
+QLineage analyzes SQL in the browser. It does not execute a query, connect to Snowflake, BigQuery, Redshift, Databricks, PostgreSQL, or another warehouse, and does not send pasted SQL to an application server.
+
+The active workspace is stored in the browser's IndexedDB database. Theme preference is stored in `localStorage`. Use **Backup** to download a JSON snapshot or import a previous backup from the editor.
+
+## Quick start
+
+### Requirements
+
+- [Node.js 24 LTS](https://nodejs.org/en/download) — this repository pins `24.22.1` in [`.nvmrc`](.nvmrc)
+- npm (included with Node.js)
 
 ```bash
+git clone https://github.com/vebrisatriadi/qlineage.git
+cd qlineage
+nvm use
+npm ci
 npm run dev
 ```
 
-Build the production bundle with:
+Open the local URL printed by Vinext, then paste SQL into the editor and select **Visualize**.
 
-```bash
-npm run build
+If you do not use `nvm`, install Node `24.22.1` or a compatible `24.x` release before running the commands. The supported range is `>=24.22.1 <25`.
+
+## Daily workflow
+
+1. **Add SQL** — paste a query or import a `.sql` file.
+2. **Visualize** — QLineage validates the input and renders the dependency graph.
+3. **Explore** — select a node to inspect columns and joins, or enable **Trace** to show its upstream and downstream dependencies.
+4. **Review a change** — choose **Compare**, provide baseline and revised SQL, then inspect structural differences before replacing a query.
+5. **Save the result** — export an image for documentation or download a JSON backup to restore the editable workspace later.
+
+## Supported SQL patterns
+
+QLineage recognizes common analytics-query constructs across PostgreSQL, Snowflake, BigQuery, Redshift, Databricks, and dbt-style SQL:
+
+- `WITH` and `WITH RECURSIVE` CTEs
+- Nested subqueries and set operations
+- Table and alias references
+- `JOIN ... ON` and `JOIN ... USING` relationships
+- Projections, aliases, aggregates, casts, and basic inferred types
+- dbt `ref()` and `source()` references
+
+It is a structural analyzer rather than a database compiler. Generated SQL, macros with runtime branches, stored procedures, temporary objects, schema-derived wildcard columns, and vendor-specific syntax can require confirmation in the warehouse, dbt manifest, catalog, or test suite.
+
+## Commands
+
+| Command | Purpose |
+| --- | --- |
+| `npm run dev` | Run the local development server. |
+| `npm run lint` | Check the source with ESLint. |
+| `npm run build` | Build the production Vinext bundle. |
+| `npm run start` | Serve the production bundle after building. |
+| `npm run deploy` | Build and deploy with Wrangler using `dist/server/wrangler.json`. |
+
+## Architecture
+
+```mermaid
+flowchart LR
+  SQL[SQL editor or file] --> Validate[Client-side validation]
+  Validate --> Parser[Lineage parser]
+  Parser --> Graph[Interactive graph]
+  Parser --> Inspector[Node inspector]
+  Parser --> Compare[Version comparison]
+  Graph --> Export[SVG / PNG / JPG]
+  Workspace[IndexedDB workspace] <--> SQL
 ```
 
-## Design boundaries
+The parser and visualizer run on the client. Browser persistence only stores the current query, the last visualized query, and graph layout. The graph remains useful offline after the application bundle has loaded.
 
-- Keep SQL parsing deterministic and browser only. New parser behavior belongs beside the existing parser helpers in `app/page.tsx` until it is extracted as one tested unit.
-- Keep shared contracts in `app/lib/lineage-types.ts`; components should not redefine node or edge shapes.
-- Keep browser specific editor behavior inside `SqlEditor` so the workspace page stays focused on application state.
-- Put graph traversals and pure graph calculations in `app/lib/graph.ts` so they can be tested independently when tests are added.
+## Project structure
+
+| Path | Responsibility |
+| --- | --- |
+| [`app/page.tsx`](app/page.tsx) | Workspace state, SQL parsing orchestration, graph canvas, inspector, and export flow. |
+| [`app/components/SqlEditor.tsx`](app/components/SqlEditor.tsx) | CodeMirror editor, syntax highlighting, folding, import, validation, and SQL jump-to behavior. |
+| [`app/components/SqlComparison.tsx`](app/components/SqlComparison.tsx) | Client-side baseline-versus-revision comparison modal. |
+| [`app/lib/lineage-types.ts`](app/lib/lineage-types.ts) | Shared node, edge, and column contracts. |
+| [`app/lib/graph.ts`](app/lib/graph.ts) | Pure graph traversal for dependency tracing. |
+| [`app/lib/lineage-comparison.ts`](app/lib/lineage-comparison.ts) | Pure diff logic for nodes, relationships, and output columns. |
+| [`app/lib/sql-lint.ts`](app/lib/sql-lint.ts) | Non-blocking SQL quality warnings. |
+| [`app/lib/workspace-storage.ts`](app/lib/workspace-storage.ts) | IndexedDB persistence and JSON backup validation. |
+| [`app/globals.css`](app/globals.css) | Application layout, theming, graph, and responsive styles. |
+| [`.github/workflows/ci.yml`](.github/workflows/ci.yml) | Node 24 CI checks for linting and production builds. |
+
+## Development guidelines
+
+- Keep parsing deterministic and client-side. Add parser behavior beside the existing helpers until it can be extracted as one tested unit.
+- Keep shared data contracts in `app/lib/lineage-types.ts`; avoid redefining node or edge shapes in components.
+- Keep editor-specific browser behavior in `SqlEditor` and graph calculations in `app/lib`.
+- Run `npm run lint` and `npm run build` before opening a pull request.
+- Preserve the privacy model: a new feature must not upload submitted SQL by default.
+
+## CI
+
+Every pull request and push to `main` or a `codex/*` branch runs `npm ci`, `npm run lint`, and `npm run build` on the Node version pinned in `.nvmrc`.
+
+## License
+
+This repository does not currently declare a license. Add one before redistributing the project or accepting external contributions under defined terms.

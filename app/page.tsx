@@ -2,7 +2,9 @@
 
 import { ChangeEvent, MouseEvent as ReactMouseEvent, WheelEvent as ReactWheelEvent, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { SqlEditor } from './components/SqlEditor';
+import { SqlComparison } from './components/SqlComparison';
 import { traceDependencies } from './lib/graph';
+import { findSelectStarWarnings } from './lib/sql-lint';
 import { breakableIdentifier, kindLabel } from './lib/lineage-types';
 import { downloadWorkspaceBackup, loadWorkspace, parseWorkspaceSnapshot, saveWorkspace } from './lib/workspace-storage';
 import type { ColumnInfo, FlowEdge, FlowNode, JoinKind, NodeKind, ParseResult } from './lib/lineage-types';
@@ -73,6 +75,12 @@ function validateSql(sql: string) {
   }
 
   if (/\bwith\b/i.test(cleaned) && !/\bwith\s+(?:recursive\s+)?(?:[\w$.-]+|"[^"]+"|`[^`]+`)(?:\s*\([^)]*\))?\s+as\s+(?:(?:not\s+)?materialized\s+)?\(/i.test(cleaned)) errors.push('A CTE after WITH must use the name AS (...) pattern.');
+  const declaredCtes = new Set<string>();
+  extractCtes(cleaned).ctes.forEach((cte) => {
+    const name = cte.name.toLowerCase();
+    if (declaredCtes.has(name)) errors.push(`Line ${lineNumberAt(cleaned, cte.start)}: duplicate CTE name \`${cte.name}\`.`);
+    declaredCtes.add(name);
+  });
   return [...new Set(errors)].slice(0, 5);
 }
 
@@ -256,8 +264,8 @@ function selectFields(sql: string): ColumnInfo[] {
 function extractCtes(sql: string) {
   const cleaned = stripSqlComments(sql.replace(/\{%-?[\s\S]*?-?%\}/g, ' ').replace(/\{\{\s*config[\s\S]*?\}\}/gi, ' '));
   const withIndex = cleaned.search(/\bwith\b/i);
-  if (withIndex < 0) return { ctes: [] as { name: string; body: string }[], finalSql: cleaned };
-  const ctes: { name: string; body: string }[] = [];
+  if (withIndex < 0) return { ctes: [] as { name: string; body: string; start: number }[], finalSql: cleaned };
+  const ctes: { name: string; body: string; start: number }[] = [];
   let cursor = withIndex + 4;
   const recursive = cleaned.slice(cursor).match(/^\s*recursive\b/i);
   if (recursive) cursor += recursive[0].length;
@@ -275,7 +283,7 @@ function extractCtes(sql: string) {
       if (char === '(') depth++;
       if (char === ')') depth--;
     }
-    ctes.push({ name, body: cleaned.slice(open + 1, i - 1).trim() });
+    ctes.push({ name, body: cleaned.slice(open + 1, i - 1).trim(), start: cursor });
     cursor = i;
     if (!cleaned.slice(cursor).match(/^\s*,/)) break;
   }
@@ -614,7 +622,7 @@ async function exportLineage(nodes: FlowNode[], edges: FlowEdge[], width: number
   if (blob) downloadBlob(blob, format);
 }
 
-const Canvas = memo(function Canvas({ result, selected, onSelect, multiSelected, setMultiSelected, query, initialLayout, onLayoutChange, onExportWorkspace }: { result: ParseResult; selected: string; onSelect: (id: string) => void; multiSelected: Set<string>; setMultiSelected: React.Dispatch<React.SetStateAction<Set<string>>>; query: string; initialLayout: WorkspaceLayout | null; onLayoutChange: (layout: WorkspaceLayout) => void; onExportWorkspace: () => void }) {
+const Canvas = memo(function Canvas({ result, selected, onSelect, onHighlightInSql, multiSelected, setMultiSelected, query, initialLayout, onLayoutChange, onExportWorkspace }: { result: ParseResult; selected: string; onSelect: (id: string) => void; onHighlightInSql: (node: FlowNode) => void; multiSelected: Set<string>; setMultiSelected: React.Dispatch<React.SetStateAction<Set<string>>>; query: string; initialLayout: WorkspaceLayout | null; onLayoutChange: (layout: WorkspaceLayout) => void; onExportWorkspace: () => void }) {
   const defaultZoom = 0.78;
   const [viewport, setViewport] = useState(() => initialLayout?.viewport || { zoom: defaultZoom, offset: { x: 18, y: 6 } });
   const [showLegend, setShowLegend] = useState(false);
@@ -905,7 +913,7 @@ const Canvas = memo(function Canvas({ result, selected, onSelect, multiSelected,
            {result.edges.map((edge) => { const from = map.get(edge.from), to = map.get(edge.to); if (!from || !to) return null; const isActive = selected === edge.from || selected === edge.to || hoveredEdge === edge.id || multiSelected.has(edge.from) || multiSelected.has(edge.to); const isTraced = traceActive && tracedNodes.has(edge.from) && tracedNodes.has(edge.to); if (edge.kind === 'recursive') { const cy = from.y; return <path key={edge.id} onMouseEnter={() => setHoveredEdge(edge.id)} onMouseLeave={() => setHoveredEdge((current) => current === edge.id ? null : current)} className={`edge edge-recursive ${isActive ? 'is-active' : ''} ${isTraced ? 'is-traced' : ''} ${matches(edge.from) ? '' : 'edge-muted'} ${traceActive && !isTraced ? 'trace-muted' : ''}`} d={`M ${from.x + 180} ${cy} C ${from.x + 200} ${cy - 52}, ${from.x + 26} ${cy - 52}, ${from.x + 46} ${cy}`} markerEnd="url(#arrow-recursive)" />; } const x1 = from.x + 226, y1 = from.y + 54, x2 = to.x, y2 = to.y + 54, bend = Math.max(60, (x2 - x1) * .5); return <path key={edge.id} onMouseEnter={() => setHoveredEdge(edge.id)} onMouseLeave={() => setHoveredEdge((current) => current === edge.id ? null : current)} className={`edge edge-${edge.kind} ${isActive ? 'is-active' : ''} ${isTraced ? 'is-traced' : ''} ${matches(edge.from) && matches(edge.to) ? '' : 'edge-muted'} ${traceActive && !isTraced ? 'trace-muted' : ''}`} d={`M ${x1} ${y1} C ${x1 + bend} ${y1}, ${x2 - bend} ${y2}, ${x2} ${y2}`} markerEnd="url(#arrow)" />; })}
          </svg>
         {marquee && <div className="marquee-selection" style={{ left: Math.min(marquee.x1, marquee.x2), top: Math.min(marquee.y1, marquee.y2), width: Math.abs(marquee.x2 - marquee.x1), height: Math.abs(marquee.y2 - marquee.y1) }} />}
-        {positionedNodes.map((node) => { const incoming = incomingByNode.get(node.id) || [], joinCount = incoming.reduce((count, edge) => count + Number(!['from', 'filter', 'recursive'].includes(edge.kind)), 0), columnHint = node.columns ? `${node.columns} columns` : node.kind === 'source' ? 'Source relation' : node.kind === 'subquery' ? 'Nested SELECT' : 'Referenced model'; const traceDirection = node.id === selected ? 'is-impact-focus' : upstreamTrace.has(node.id) && downstreamTrace.has(node.id) ? 'is-impact-both' : upstreamTrace.has(node.id) ? 'is-impact-upstream' : downstreamTrace.has(node.id) ? 'is-impact-downstream' : ''; return <button key={node.id} className={`flow-node kind-${node.kind} ${node.isRecursive ? 'is-recursive' : ''} ${selected === node.id ? 'is-selected' : ''} ${multiSelected.has(node.id) ? 'is-multi-selected' : ''} ${matches(node.id) ? '' : 'is-muted'} ${traceDirection} ${traceActive && !tracedNodes.has(node.id) ? 'trace-muted' : ''}`} style={{ left: node.x, top: node.y }} onMouseDown={(event) => startNodeDrag(event, node)} onClick={(event) => { if (justDraggedNode.current) { justDraggedNode.current = false; return; } if (event.metaKey || event.ctrlKey) { if (selected) onSelect(''); setMultiSelected((prev) => { const next = new Set(prev); if (next.has(node.id)) next.delete(node.id); else next.add(node.id); return next; }); } else { setMultiSelected(new Set([node.id])); onSelect(node.id); } }}><span className="node-top"><i className={`node-icon ${node.isRecursive ? 'recursive' : node.kind}`}>{node.isRecursive ? '↻' : node.kind === 'output' ? '✓' : node.kind === 'cte' ? 'C' : node.kind === 'subquery' ? 'S' : '▦'}</i><span>{kindLabel[node.kind]}</span></span><strong title={node.label}>{node.label}</strong><span className="node-meta">{columnHint}{joinCount > 0 && <em>{joinCount} joins</em>}</span>{node.joinFields.length > 0 && <span className="node-join-fields" title={node.joinFields.join(' · ')}>⋈ {node.joinFields.slice(0, 2).join(' · ')}{node.joinFields.length > 2 ? ` +${node.joinFields.length - 2}` : ''}</span>}<i className="port port-in" /><i className="port port-out" /></button>; })}
+        {positionedNodes.map((node) => { const incoming = incomingByNode.get(node.id) || [], joinCount = incoming.reduce((count, edge) => count + Number(!['from', 'filter', 'recursive'].includes(edge.kind)), 0), columnHint = node.columns ? `${node.columns} columns` : node.kind === 'source' ? 'Source relation' : node.kind === 'subquery' ? 'Nested SELECT' : 'Referenced model'; const traceDirection = node.id === selected ? 'is-impact-focus' : upstreamTrace.has(node.id) && downstreamTrace.has(node.id) ? 'is-impact-both' : upstreamTrace.has(node.id) ? 'is-impact-upstream' : downstreamTrace.has(node.id) ? 'is-impact-downstream' : ''; return <button key={node.id} className={`flow-node kind-${node.kind} ${node.isRecursive ? 'is-recursive' : ''} ${selected === node.id ? 'is-selected' : ''} ${multiSelected.has(node.id) ? 'is-multi-selected' : ''} ${matches(node.id) ? '' : 'is-muted'} ${traceDirection} ${traceActive && !tracedNodes.has(node.id) ? 'trace-muted' : ''}`} style={{ left: node.x, top: node.y }} onMouseDown={(event) => startNodeDrag(event, node)} onClick={(event) => { if (justDraggedNode.current) { justDraggedNode.current = false; return; } if (event.metaKey || event.ctrlKey) { if (selected) onSelect(''); setMultiSelected((prev) => { const next = new Set(prev); if (next.has(node.id)) next.delete(node.id); else next.add(node.id); return next; }); } else { setMultiSelected(new Set([node.id])); onSelect(node.id); onHighlightInSql(node); } }}><span className="node-top"><i className={`node-icon ${node.isRecursive ? 'recursive' : node.kind}`}>{node.isRecursive ? '↻' : node.kind === 'output' ? '✓' : node.kind === 'cte' ? 'C' : node.kind === 'subquery' ? 'S' : '▦'}</i><span>{kindLabel[node.kind]}</span></span><strong title={node.label}>{node.label}</strong><span className="node-meta">{columnHint}{joinCount > 0 && <em>{joinCount} joins</em>}</span>{node.joinFields.length > 0 && <span className="node-join-fields" title={node.joinFields.join(' · ')}>⋈ {node.joinFields.slice(0, 2).join(' · ')}{node.joinFields.length > 2 ? ` +${node.joinFields.length - 2}` : ''}</span>}<i className="port port-in" /><i className="port port-out" /></button>; })}
       </div>
       <div className="zoom-controls"><button onClick={() => scheduleViewport({ ...viewportRef.current, zoom: Math.min(1.3, viewportRef.current.zoom + .1) })} aria-label="Zoom in">+</button><span>{Math.round(viewport.zoom * 100)}%</span><button onClick={() => scheduleViewport({ ...viewportRef.current, zoom: Math.max(.45, viewportRef.current.zoom - .1) })} aria-label="Zoom out">−</button><button onClick={() => { if (Object.keys(nodePositionsRef.current).length > 0) { setUndoStack((prev) => [...prev.slice(-30), { ...nodePositionsRef.current }]); setRedoStack([]); } const zoom = window.innerWidth <= 480 ? 0.55 : window.innerWidth <= 860 ? 0.65 : window.innerWidth <= 1024 ? 0.72 : defaultZoom; setNodePositions({}); scheduleViewport({ zoom, offset: { x: 18, y: 6 } }); }} aria-label="Reset view">⌖</button></div>
       <button className={`legend-corner-button ${showLegend ? 'active' : ''}`} onClick={() => setShowLegend((open) => !open)} aria-expanded={showLegend} aria-label="Toggle graph legend">Legend <span>{showLegend ? '×' : '?'}</span></button>
@@ -1091,8 +1099,10 @@ export default function Home() {
   const [query, setQuery] = useState('');
   const [notice, setNotice] = useState('');
   const [validationErrors, setValidationErrors] = useState<string[]>([]);
+  const [sqlWarnings, setSqlWarnings] = useState<string[]>([]);
   const [showEditor, setShowEditor] = useState(true);
   const [showInspector, setShowInspector] = useState(false);
+  const [showComparison, setShowComparison] = useState(false);
   const [guideTab, setGuideTab] = useState<string | null>(null);
   const [darkMode, setDarkMode] = useState(false);
   const [leftWidth, setLeftWidth] = useState(388);
@@ -1129,6 +1139,7 @@ export default function Home() {
         if (!active) return;
         if (snapshot) {
           setSql(snapshot.sql);
+          setSqlWarnings(findSelectStarWarnings(snapshot.sql));
           setParsedSql(snapshot.parsedSql);
           setWorkspaceLayout(snapshot.layout);
           setVisualizeCount((count) => count + 1);
@@ -1198,7 +1209,7 @@ export default function Home() {
       setTimeout(() => setNotice(''), 2400);
     }
   };
-  const visualize = useCallback(() => { const errors = validateSql(sql); setValidationErrors(errors); if (errors.length) { setNotice('Fix the SQL errors before visualizing'); return; } setWorkspaceLayout(null); setParsedSql(sql); setVisualizeCount((c) => c + 1); setSelected('FINAL OUTPUT'); if (window.matchMedia('(max-width: 860px)').matches) setShowEditor(false); setShowInspector(true); setNotice('Lineage rebuilt'); }, [sql]);
+  const visualize = useCallback(() => { const errors = validateSql(sql); setValidationErrors(errors); setSqlWarnings(findSelectStarWarnings(sql)); if (errors.length) { setNotice('Fix the SQL errors before visualizing'); return; } setWorkspaceLayout(null); setParsedSql(sql); setVisualizeCount((c) => c + 1); setSelected('FINAL OUTPUT'); if (window.matchMedia('(max-width: 860px)').matches) setShowEditor(false); setShowInspector(true); setNotice('Lineage rebuilt'); }, [sql]);
   useEffect(() => {
   const handleShortcut = (event: KeyboardEvent) => {
     if (event.isComposing || (!event.metaKey && !event.ctrlKey) || event.key !== 'Enter') return;
@@ -1209,7 +1220,7 @@ export default function Home() {
     window.addEventListener('keydown', handleShortcut, true);
     return () => window.removeEventListener('keydown', handleShortcut, true);
   }, [visualize]);
-  const upload = async (event: ChangeEvent<HTMLInputElement>) => { const file = event.target.files?.[0]; if (!file) return; const text = await file.text(); if (file.name.toLowerCase().endsWith('.json')) { const snapshot = parseWorkspaceSnapshot(text); if (!snapshot) { setNotice(`${file.name}: invalid workspace backup`); setTimeout(() => setNotice(''), 2400); return; } setSql(snapshot.sql); setParsedSql(snapshot.parsedSql); setWorkspaceLayout(snapshot.layout); setVisualizeCount((count) => count + 1); setSelected(snapshot.parsedSql ? 'FINAL OUTPUT' : ''); setShowInspector(Boolean(snapshot.parsedSql)); setNotice(`${file.name} restored`); setTimeout(() => setNotice(''), 2400); event.target.value = ''; return; } setSql(text); const errors = validateSql(text); setValidationErrors(errors); if (!errors.length) { setWorkspaceLayout(null); setParsedSql(text); setVisualizeCount((c) => c + 1); setSelected('FINAL OUTPUT'); setShowInspector(true); } setNotice(errors.length ? `${file.name}: SQL needs attention` : `${file.name} loaded`); setTimeout(() => setNotice(''), 2400); event.target.value = ''; };
+  const upload = async (event: ChangeEvent<HTMLInputElement>) => { const file = event.target.files?.[0]; if (!file) return; const text = await file.text(); if (file.name.toLowerCase().endsWith('.json')) { const snapshot = parseWorkspaceSnapshot(text); if (!snapshot) { setNotice(`${file.name}: invalid workspace backup`); setTimeout(() => setNotice(''), 2400); return; } setSql(snapshot.sql); setSqlWarnings(findSelectStarWarnings(snapshot.sql)); setParsedSql(snapshot.parsedSql); setWorkspaceLayout(snapshot.layout); setVisualizeCount((count) => count + 1); setSelected(snapshot.parsedSql ? 'FINAL OUTPUT' : ''); setShowInspector(Boolean(snapshot.parsedSql)); setNotice(`${file.name} restored`); setTimeout(() => setNotice(''), 2400); event.target.value = ''; return; } setSql(text); setSqlWarnings(findSelectStarWarnings(text)); const errors = validateSql(text); setValidationErrors(errors); if (!errors.length) { setWorkspaceLayout(null); setParsedSql(text); setVisualizeCount((c) => c + 1); setSelected('FINAL OUTPUT'); setShowInspector(true); } setNotice(errors.length ? `${file.name}: SQL needs attention` : `${file.name} loaded`); setTimeout(() => setNotice(''), 2400); event.target.value = ''; };
   const resizeSidebar = (event: ReactMouseEvent<HTMLDivElement>) => { if (!resizing) return; if (resizing === 'left') setLeftWidth(Math.max(260, Math.min(620, event.clientX))); else setRightWidth(Math.max(260, Math.min(520, window.innerWidth - event.clientX))); };
   const jumpToSql = (node: FlowNode) => {
     setJumpRequest((request) => ({ node, requestId: (request?.requestId || 0) + 1 }));
@@ -1219,10 +1230,10 @@ export default function Home() {
   return <main id="workspace" className={`app-shell ${darkMode ? 'theme-dark' : ''}`}>
     <header className="topbar"><a className="brand" href="#workspace" aria-label="Return to the QLineage workspace"><span className="brand-mark"><i /><i /><i /></span><strong>QLineage</strong></a><nav className="main-nav" aria-label="Product information"><a href="#overview" onClick={openGuide('overview')}>Overview</a><a href="#features" onClick={openGuide('features')}>Features</a><a href="#workflow" onClick={openGuide('workflow')}>How it works</a></nav><div className="header-actions"><label className="search"><span>⌕</span><input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Find a node…" aria-label="Find a lineage node" /></label><button className="theme-toggle" onClick={shareWorkspace} aria-label="Share QLineage" title="Share QLineage"><span aria-hidden="true">↗</span></button><button className="theme-toggle" onClick={toggleDarkMode} aria-label={darkMode ? 'Use light mode' : 'Use dark mode'} title={darkMode ? 'Light mode' : 'Dark mode'} aria-pressed={darkMode}><span aria-hidden="true">{darkMode ? '☀' : '☾'}</span></button></div></header>
     <div className={`workspace ${showEditor ? '' : 'editor-hidden'} ${showInspector ? '' : 'inspector-hidden'} ${resizing ? 'is-resizing' : ''}`} style={{ gridTemplateColumns: `${showEditor ? leftWidth : 0}px minmax(0, 1fr) ${showInspector ? rightWidth : 0}px` }} onMouseMove={resizeSidebar} onMouseUp={() => setResizing(null)} onMouseLeave={() => setResizing(null)}>
-      <SqlEditor value={sql} darkMode={darkMode} validationErrors={validationErrors} onChange={(value) => { setSql(value); if (validationErrors.length) setValidationErrors([]); }} onUpload={upload} onVisualize={visualize} onHide={() => setShowEditor(false)} jumpTo={jumpRequest} />
+      <SqlEditor value={sql} darkMode={darkMode} validationErrors={validationErrors} sqlWarnings={sqlWarnings} onChange={(value) => { setSql(value); setSqlWarnings(findSelectStarWarnings(value)); if (validationErrors.length) setValidationErrors([]); }} onUpload={upload} onVisualize={visualize} onCompare={() => setShowComparison(true)} onHide={() => setShowEditor(false)} jumpTo={jumpRequest} />
       {showEditor && <div className="sidebar-resizer left" style={{ left: leftWidth - 3 }} onMouseDown={() => setResizing('left')} role="separator" aria-label="Resize SQL editor" />}
       {!showEditor && <button className="open-editor sidebar-edge-icon" onClick={() => { setShowEditor(true); if (window.matchMedia('(max-width: 860px)').matches) setShowInspector(false); }} aria-label="Show SQL editor" title="Show SQL editor"><span aria-hidden="true">⇥</span></button>}
-      <Canvas key={visualizeCount} result={result} selected={selectedNode?.id || ''} onSelect={handleSelectNode} multiSelected={multiSelected} setMultiSelected={setMultiSelected} query={query} initialLayout={workspaceLayout} onLayoutChange={updateWorkspaceLayout} onExportWorkspace={() => { downloadWorkspaceBackup({ version: 1, sql, parsedSql, layout: workspaceLayout, savedAt: Date.now() }); setNotice('Workspace backup downloaded'); setTimeout(() => setNotice(''), 2400); }} />
+      <Canvas key={visualizeCount} result={result} selected={selectedNode?.id || ''} onSelect={handleSelectNode} onHighlightInSql={jumpToSql} multiSelected={multiSelected} setMultiSelected={setMultiSelected} query={query} initialLayout={workspaceLayout} onLayoutChange={updateWorkspaceLayout} onExportWorkspace={() => { downloadWorkspaceBackup({ version: 1, sql, parsedSql, layout: workspaceLayout, savedAt: Date.now() }); setNotice('Workspace backup downloaded'); setTimeout(() => setNotice(''), 2400); }} />
       {showInspector && <div className="sidebar-resizer right" style={{ right: rightWidth - 3 }} onMouseDown={() => setResizing('right')} role="separator" aria-label="Resize inspector" />}
       {!showInspector && <button className="open-inspector sidebar-edge-icon" onClick={() => { setShowInspector(true); if (window.matchMedia('(max-width: 860px)').matches) setShowEditor(false); }} aria-label="Show inspector" title="Show inspector"><span aria-hidden="true">⇤</span></button>}
       {showInspector && <aside className="inspector-panel">
@@ -1268,6 +1279,6 @@ export default function Home() {
         )}
         <footer className="inspector-footer"><span><i />{result.cteCount} CTEs</span>{result.recursiveCount > 0 && <span><i className="recursive" />{result.recursiveCount} recursive</span>}<span><i />{result.joinCount} joins</span><span><i />{result.nodes.filter((n) => n.kind === 'source' || n.kind === 'model').length} sources</span></footer>
       </aside>}
-    </div><ProductGuide key={guideTab || 'closed'} activeSection={guideTab} onClose={() => setGuideTab(null)} />{notice && <div className="toast"><span>✓</span>{notice}</div>}
+    </div>{showComparison && <SqlComparison currentSql={sql} parseSql={parseSql} onClose={() => setShowComparison(false)} />}<ProductGuide key={guideTab || 'closed'} activeSection={guideTab} onClose={() => setGuideTab(null)} />{notice && <div className="toast"><span>✓</span>{notice}</div>}
   </main>;
 }

@@ -13,9 +13,11 @@ type SqlEditorProps = {
   value: string;
   darkMode: boolean;
   validationErrors: string[];
+  sqlWarnings: string[];
   onChange: (value: string) => void;
   onUpload: (event: ChangeEvent<HTMLInputElement>) => void;
   onVisualize: () => void;
+  onCompare: () => void;
   onHide: () => void;
   jumpTo: { node: Pick<FlowNode, 'kind' | 'label' | 'sql'>; requestId: number } | null;
 };
@@ -121,12 +123,12 @@ function findNodeRange(sql: string, node: Pick<FlowNode, 'kind' | 'label' | 'sql
   if (node.kind === 'output') {
     const selects = [...sql.matchAll(/\bselect\b/gi)];
     const match = selects.at(-1);
-    return match?.index === undefined ? null : { from: match.index, to: match.index + match[0].length };
+    return match?.index === undefined ? null : { from: match.index, to: selectEnd(sql, match.index) };
   }
 
   if (node.kind === 'subquery' && node.sql) {
     const index = sql.indexOf(node.sql);
-    if (index >= 0) return { from: index, to: index + Math.min(node.sql.length, 96) };
+    if (index >= 0) return { from: index, to: index + node.sql.length };
   }
 
   const escapedLabel = node.label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -134,10 +136,14 @@ function findNodeRange(sql: string, node: Pick<FlowNode, 'kind' | 'label' | 'sql
     ? new RegExp('(?:["`])?' + escapedLabel + '(?:["`])?\\s+as\\s*\\(', 'i').exec(sql)
     : new RegExp(escapedLabel, 'i').exec(sql);
   if (!definition || definition.index === undefined) return null;
-  return { from: definition.index, to: definition.index + definition[0].length };
+  if (node.kind !== 'cte') return { from: definition.index, to: definition.index + definition[0].length };
+
+  const open = definition.index + definition[0].lastIndexOf('(');
+  const close = matchingParen(sql, open);
+  return { from: definition.index, to: close > open ? close + 1 : definition.index + definition[0].length };
 }
 
-export function SqlEditor({ value, darkMode, validationErrors, onChange, onUpload, onVisualize, onHide, jumpTo }: SqlEditorProps) {
+export function SqlEditor({ value, darkMode, validationErrors, sqlWarnings, onChange, onUpload, onVisualize, onCompare, onHide, jumpTo }: SqlEditorProps) {
   const editorView = useRef<EditorView | null>(null);
   const editorExtensions = darkMode ? [...extensions, darkTheme, syntaxHighlighting(darkHighlight)] : extensions;
   useEffect(() => {
@@ -156,9 +162,10 @@ export function SqlEditor({ value, darkMode, validationErrors, onChange, onUploa
     return () => window.cancelAnimationFrame(frame);
   }, [jumpTo]);
   return <aside className="editor-panel">
-    <div className="panel-head"><div><span className="eyebrow">QUERY INPUT</span><h1>SQL Lineage Workspace</h1></div><button className="sidebar-icon-button" onClick={onHide} aria-label="Hide SQL editor" title="Hide SQL editor"><span aria-hidden="true">⇤</span></button></div>
+    <div className="panel-head"><div><span className="eyebrow">QUERY INPUT</span><h1>SQL Lineage Workspace</h1></div><div className="editor-head-actions"><button className="compare-button" onClick={onCompare}>Compare</button><button className="sidebar-icon-button" onClick={onHide} aria-label="Hide SQL editor" title="Hide SQL editor"><span aria-hidden="true">⇤</span></button></div></div>
     <div className="code-wrap"><CodeMirror value={value} width="100%" height="100%" extensions={editorExtensions} basicSetup={{ lineNumbers: true, highlightActiveLine: true, bracketMatching: true, closeBrackets: true, autocompletion: true, foldGutter: true }} onCreateEditor={(view) => { editorView.current = view; }} onChange={onChange} /></div>
     {validationErrors.length > 0 && <div className="validation-errors" role="alert"><strong>Invalid SQL</strong>{validationErrors.map((error) => <p key={error}>• {error}</p>)}</div>}
+    {sqlWarnings.length > 0 && <div className="sql-warnings" role="status"><strong>Review wildcard selection</strong>{sqlWarnings.map((warning) => <p key={warning}>• {warning}</p>)}</div>}
     <div className="editor-footer"><label className="upload-button">Import file<input type="file" accept=".sql,.json,application/json" onChange={onUpload} /></label><button className={`run-button ${validationErrors.length ? 'has-errors' : ''}`} onClick={onVisualize} title="Visualize (Cmd/Ctrl + Enter)" aria-keyshortcuts="Meta+Enter Control+Enter">Visualize</button></div>
   </aside>;
 }
