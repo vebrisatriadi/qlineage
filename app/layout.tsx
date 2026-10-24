@@ -1,8 +1,8 @@
 import type { Metadata } from 'next';
 import { Geist, Geist_Mono } from 'next/font/google';
 import './globals.css';
+import { siteUrl } from './lib/site-url';
 
-const siteUrl = process.env.NEXT_PUBLIC_SITE_URL?.replace(/\/$/, '');
 const title = 'SQL Lineage Workspace | QLineage';
 const description = 'Paste or upload SQL to visualize CTEs, subqueries, dbt models, sources, joins, and column relationships in an interactive lineage graph.';
 
@@ -17,14 +17,14 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  metadataBase: siteUrl ? new URL(siteUrl) : undefined,
+  metadataBase: new URL(siteUrl),
   title,
   description,
   applicationName: 'QLineage',
   category: 'developer tools',
   creator: 'QLineage',
   publisher: 'QLineage',
-  alternates: siteUrl ? { canonical: '/' } : undefined,
+  alternates: { canonical: '/' },
   icons: {
     icon: [{ url: '/favicon.svg', type: 'image/svg+xml' }],
     apple: [{ url: '/apple-touch-icon.png', sizes: '180x180', type: 'image/png' }],
@@ -47,7 +47,7 @@ export const metadata: Metadata = {
     type: 'website',
     siteName: 'QLineage',
     locale: 'en_US',
-    url: siteUrl || undefined,
+    url: siteUrl,
     images: [{ url: '/og.png', width: 1200, height: 630, alt: 'QLineage SQL lineage visualizer' }],
   },
   twitter: {
@@ -64,7 +64,7 @@ const structuredData = {
     {
       '@type': 'WebSite',
       name: 'QLineage',
-      ...(siteUrl ? { url: siteUrl } : {}),
+      url: siteUrl,
       description,
     },
     {
@@ -73,7 +73,7 @@ const structuredData = {
       applicationCategory: 'DeveloperApplication',
       operatingSystem: 'Any',
       description,
-      ...(siteUrl ? { url: siteUrl } : {}),
+      url: siteUrl,
       offers: {
         '@type': 'Offer',
         price: '0',
