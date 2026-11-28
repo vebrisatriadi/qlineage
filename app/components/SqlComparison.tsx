@@ -1,13 +1,11 @@
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
-import { compareLineage } from '../lib/lineage-comparison';
+import { useEffect, useRef, useState } from 'react';
+import { compareSqlVersions } from '../lib/lineage-comparison';
 import type { ChangeType, LineageChange } from '../lib/lineage-comparison';
-import type { ParseResult } from '../lib/lineage-types';
 
 type SqlComparisonProps = {
   currentSql: string;
-  parseSql: (sql: string) => ParseResult;
   onClose: () => void;
 };
 
@@ -17,62 +15,151 @@ const changeLabel: Record<ChangeType, string> = {
   modified: 'Changed',
 };
 
+const initialChangeCount = 8;
+
 function ChangeList({ title, changes }: { title: string; changes: LineageChange[] }) {
-  const visibleChanges = changes.slice(0, 8);
-  return <section className="comparison-section">
-    <div className="comparison-section-head"><h3>{title}</h3><span>{changes.length}</span></div>
-    {changes.length ? <ul className="comparison-list">
-      {visibleChanges.map((change) => <li key={`${change.type}-${change.label}`}>
-        <b className={`comparison-change ${change.type}`}>{changeLabel[change.type]}</b>
-        <span><strong>{change.label}</strong>{change.detail && <small>{change.detail}</small>}</span>
-      </li>)}
-      {changes.length > visibleChanges.length && <li className="comparison-more">+{changes.length - visibleChanges.length} more changes</li>}
-    </ul> : <p className="comparison-empty">No structural changes found.</p>}
-  </section>;
+  const [showAll, setShowAll] = useState(false);
+  if (!changes.length) return null;
+  const visibleChanges = showAll ? changes : changes.slice(0, initialChangeCount);
+
+  return (
+    <section className="comparison-section">
+      <h3>{title} <span>{changes.length}</span></h3>
+      <ul className="comparison-list">
+        {visibleChanges.map((change) => (
+          <li key={change.id}>
+            <div className="comparison-change-heading">
+              <strong>{change.label}</strong>
+              {change.detail && <small>{change.detail}</small>}
+              <span className={'comparison-change ' + change.type}>{changeLabel[change.type]}</span>
+            </div>
+            {(change.before !== undefined || change.after !== undefined) && (
+              <div className="comparison-snippets">
+                <div><span>Before</span><pre><code>{change.before ?? '—'}</code></pre></div>
+                <div><span>After</span><pre><code>{change.after ?? '—'}</code></pre></div>
+              </div>
+            )}
+          </li>
+        ))}
+      </ul>
+      {changes.length > initialChangeCount && (
+        <button className="comparison-use-current" type="button" aria-expanded={showAll} onClick={() => setShowAll(!showAll)}>
+          {showAll ? 'Show fewer' : 'Show ' + (changes.length - initialChangeCount) + ' more'}
+        </button>
+      )}
+    </section>
+  );
 }
 
-export function SqlComparison({ currentSql, parseSql, onClose }: SqlComparisonProps) {
+function ValidationErrors({ id, errors }: { id: string; errors: string[] }) {
+  if (!errors.length) return null;
+  return (
+    <ul id={id} className="comparison-validation" role="alert">
+      {errors.map((error) => <li key={error}>{error}</li>)}
+    </ul>
+  );
+}
+
+export function SqlComparison({ currentSql, onClose }: SqlComparisonProps) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const baselineEditor = useRef<HTMLTextAreaElement>(null);
+  const nextEditor = useRef<HTMLTextAreaElement>(null);
   const [baselineSql, setBaselineSql] = useState('');
   const [nextSql, setNextSql] = useState(currentSql);
-  const [hasCompared, setHasCompared] = useState(false);
+  const [attempt, setAttempt] = useState<ReturnType<typeof compareSqlVersions> | null>(null);
 
   useEffect(() => {
-    const closeOnEscape = (event: KeyboardEvent) => { if (event.key === 'Escape') onClose(); };
-    window.addEventListener('keydown', closeOnEscape);
-    return () => window.removeEventListener('keydown', closeOnEscape);
-  }, [onClose]);
+    const element = dialog.current;
+    if (!element) return;
+    element.showModal();
+    baselineEditor.current?.focus();
+    return () => element.close();
+  }, []);
 
-  const comparison = useMemo(() => {
-    if (!hasCompared || !baselineSql.trim() || !nextSql.trim()) return null;
-    return compareLineage(parseSql(baselineSql), parseSql(nextSql));
-  }, [baselineSql, hasCompared, nextSql, parseSql]);
+  function runComparison() {
+    const result = compareSqlVersions(baselineSql, nextSql);
+    setAttempt(result);
+    if (result.baselineErrors.length) baselineEditor.current?.focus();
+    else if (result.nextErrors.length) nextEditor.current?.focus();
+  }
 
-  const totalChanges = comparison ? comparison.nodes.length + comparison.relationships.length + comparison.outputColumns.length : 0;
-  const canCompare = Boolean(baselineSql.trim() && nextSql.trim());
+  const baselineErrors = attempt?.baselineErrors ?? [];
+  const nextErrors = attempt?.nextErrors ?? [];
+  const comparison = attempt?.comparison;
+  const totalChanges = comparison ? Object.values(comparison).reduce((total, changes) => total + changes.length, 0) : 0;
 
-  return <div className="comparison-overlay" role="presentation" onMouseDown={onClose}>
-    <section className="comparison-dialog" role="dialog" aria-modal="true" aria-labelledby="comparison-title" onMouseDown={(event) => event.stopPropagation()}>
-      <header className="comparison-header">
-        <div><span className="eyebrow">CLIENT-SIDE ANALYSIS</span><h2 id="comparison-title">Compare SQL versions</h2><p>See lineage and output-schema changes before you replace a query.</p></div>
-        <button className="sidebar-icon-button" onClick={onClose} aria-label="Close SQL comparison" title="Close comparison">×</button>
-      </header>
-      <div className="comparison-editors">
-        <label><span>BASELINE SQL</span><textarea value={baselineSql} onChange={(event) => { setBaselineSql(event.target.value); setHasCompared(false); }} placeholder="Paste the previous version…" spellCheck={false} /></label>
-        <label><span>NEW SQL</span><textarea value={nextSql} onChange={(event) => { setNextSql(event.target.value); setHasCompared(false); }} placeholder="Paste the revised version…" spellCheck={false} /></label>
-      </div>
-      <footer className="comparison-actions">
-        <button className="comparison-use-current" onClick={() => { setNextSql(currentSql); setHasCompared(false); }}>Use workspace SQL</button>
-        <button className="run-button" onClick={() => setHasCompared(true)} disabled={!canCompare}>Compare versions</button>
-      </footer>
-      {hasCompared && !comparison && <p className="comparison-validation">Add both SQL versions to compare them.</p>}
-      {comparison && <div className="comparison-results" aria-live="polite">
-        <div className="comparison-summary"><strong>{totalChanges ? `${totalChanges} lineage changes found` : 'No lineage changes found'}</strong><span>{comparison.nodes.filter((change) => change.type === 'added').length} added · {comparison.nodes.filter((change) => change.type === 'removed').length} removed · {comparison.nodes.filter((change) => change.type === 'modified').length} changed nodes</span></div>
-        <div className="comparison-grid">
-          <ChangeList title="Nodes" changes={comparison.nodes} />
-          <ChangeList title="Relationships" changes={comparison.relationships} />
-          <ChangeList title="Output columns" changes={comparison.outputColumns} />
+  return (
+    <dialog
+      ref={dialog}
+      className="comparison-overlay"
+      aria-labelledby="comparison-title"
+      onCancel={(event) => { event.preventDefault(); onClose(); }}
+      onClick={(event) => { if (event.target === event.currentTarget) onClose(); }}
+    >
+      <section className="comparison-dialog">
+        <header className="comparison-header">
+          <div>
+            <h2 id="comparison-title">Compare SQL versions</h2>
+            <p>Review changes to filters, joins, and output columns before replacing a query.</p>
+          </div>
+          <button className="sidebar-icon-button" type="button" onClick={onClose} aria-label="Close SQL comparison">×</button>
+        </header>
+        <form
+          onSubmit={(event) => { event.preventDefault(); runComparison(); }}
+          onKeyDown={(event) => {
+            if ((event.metaKey || event.ctrlKey) && event.key === 'Enter' && !event.nativeEvent.isComposing) {
+              event.preventDefault();
+              event.currentTarget.requestSubmit();
+            }
+          }}
+        >
+          <div className="comparison-editors">
+            <div>
+              <label htmlFor="comparison-baseline">Baseline SQL</label>
+              <textarea
+                id="comparison-baseline" ref={baselineEditor} value={baselineSql}
+                onChange={(event) => { setBaselineSql(event.target.value); setAttempt(null); }}
+                placeholder="Paste the previous version…" spellCheck={false}
+                aria-invalid={baselineErrors.length > 0}
+                aria-describedby={baselineErrors.length ? 'comparison-baseline-errors' : undefined}
+              />
+              <ValidationErrors id="comparison-baseline-errors" errors={baselineErrors} />
+            </div>
+            <div>
+              <label htmlFor="comparison-next">New SQL</label>
+              <textarea
+                id="comparison-next" ref={nextEditor} value={nextSql}
+                onChange={(event) => { setNextSql(event.target.value); setAttempt(null); }}
+                placeholder="Paste the revised version…" spellCheck={false}
+                aria-invalid={nextErrors.length > 0}
+                aria-describedby={nextErrors.length ? 'comparison-next-errors' : undefined}
+              />
+              <ValidationErrors id="comparison-next-errors" errors={nextErrors} />
+            </div>
+          </div>
+          <footer className="comparison-actions">
+            <button className="comparison-use-current" type="button" onClick={() => { setNextSql(currentSql); setAttempt(null); }}>
+              Use workspace SQL
+            </button>
+            <button className="run-button" type="submit" aria-keyshortcuts="Control+Enter Meta+Enter">Compare versions</button>
+          </footer>
+        </form>
+        <div role="status" aria-atomic="true">
+          {comparison && (
+            <p className="comparison-summary">
+              {totalChanges ? totalChanges + (totalChanges === 1 ? ' change found' : ' changes found') : 'No lineage changes found.'}
+            </p>
+          )}
         </div>
-      </div>}
-    </section>
-  </div>;
+        {comparison && totalChanges > 0 && (
+          <div className="comparison-results">
+            <ChangeList title="Filters" changes={comparison.filters} />
+            <ChangeList title="Relationships" changes={comparison.relationships} />
+            <ChangeList title="Output columns" changes={comparison.outputColumns} />
+            <ChangeList title="Nodes" changes={comparison.nodes} />
+          </div>
+        )}
+      </section>
+    </dialog>
+  );
 }

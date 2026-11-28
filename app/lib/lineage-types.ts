@@ -7,6 +7,22 @@ export type ColumnInfo = {
   inferred: boolean;
 };
 
+export type ProjectionInput = { parts: string[] };
+
+export type ColumnProjection = {
+  name: string;
+  identifier?: string;
+  expression: string;
+  inputs: ProjectionInput[];
+  issue?: string;
+};
+
+export type ProjectionScope = {
+  columns: ColumnProjection[];
+  relations: { nodeId: string; qualifiers: string[] }[];
+  incomplete: boolean;
+};
+
 export type FlowNode = {
   id: string;
   label: string;
@@ -27,6 +43,7 @@ export type FlowEdge = {
   to: string;
   kind: JoinKind;
   condition?: string;
+  joinClauses?: { operator: string; condition?: string }[];
   joinColumns?: string[];
   sourceAlias?: string;
 };
@@ -34,6 +51,7 @@ export type FlowEdge = {
 export type ParseResult = {
   nodes: FlowNode[];
   edges: FlowEdge[];
+  projections: Map<string, ProjectionScope>;
   cteCount: number;
   joinCount: number;
   recursiveCount: number;

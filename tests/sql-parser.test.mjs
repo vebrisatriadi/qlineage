@@ -1,0 +1,129 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { parseSql, validateSql } from '../app/lib/sql-parser.ts';
+
+function parseValidSql(sql) {
+  assert.deepEqual(validateSql(sql), []);
+  const result = parseSql(sql);
+  const nodeIds = new Set(result.nodes.map(({ id }) => id));
+  for (const { from, to } of result.edges) {
+    assert.ok(nodeIds.has(from), 'Missing edge source: ' + from);
+    assert.ok(nodeIds.has(to), 'Missing edge target: ' + to);
+  }
+  return result;
+}
+
+function edgeList({ edges }) {
+  return edges.map(({ from, to, kind }) => [from, to, kind]);
+}
+
+test('ignores relation keywords and subquery syntax in string literals', () => {
+  const result = parseValidSql(`
+    SELECT 'from ghost_table' AS note,
+           'it''s a JOIN ghost_join' AS description,
+           'WITH fake AS (SELECT id FROM ghost_cte)' AS example,
+           'EXISTS (SELECT id FROM ghost_subquery)' AS predicate
+    FROM actual_table
+  `);
+
+  assert.deepEqual(result.nodes.map(({ id }) => id), ['actual_table', 'FINAL OUTPUT']);
+  assert.deepEqual(edgeList(result), [['actual_table', 'FINAL OUTPUT', 'from']]);
+});
+
+test('resolves unquoted CTE references to their declared names', () => {
+  const result = parseValidSql(`
+    WITH orders AS (SELECT id FROM raw_orders),
+         Report AS (SELECT id FROM ORDERS)
+    SELECT id FROM report
+  `);
+
+  assert.deepEqual(edgeList(result), [
+    ['raw_orders', 'orders', 'from'],
+    ['orders', 'Report', 'from'],
+    ['Report', 'FINAL OUTPUT', 'from'],
+  ]);
+});
+
+test('connects a mixed-case recursive reference back to its own CTE', () => {
+  const result = parseValidSql(`
+    WITH RECURSIVE counter AS (
+      SELECT 1 AS n
+      UNION ALL
+      SELECT n + 1 FROM COUNTER WHERE n < 3
+    )
+    SELECT n FROM COUNTER
+  `);
+
+  assert.equal(result.recursiveCount, 1);
+  assert.ok(result.nodes.find(({ id }) => id === 'counter').isRecursive);
+  assert.deepEqual(edgeList(result), [
+    ['counter', 'counter', 'recursive'],
+    ['counter', 'FINAL OUTPUT', 'from'],
+  ]);
+});
+
+test('still rejects duplicate unquoted CTE names with different casing', () => {
+  assert.match(validateSql('WITH x AS (SELECT 1), X AS (SELECT 2) SELECT * FROM x').join('\n'), /duplicate CTE name/i);
+});
+
+test('keeps quoted CTEs that differ in case distinct', () => {
+  const result = parseValidSql(`
+    WITH "Orders" AS (SELECT id FROM archived_orders),
+         "orders" AS (SELECT id FROM "Orders")
+    SELECT id FROM "orders"
+  `);
+
+  assert.equal(result.recursiveCount, 0);
+  assert.deepEqual(edgeList(result), [
+    ['archived_orders', 'Orders', 'from'],
+    ['Orders', 'orders', 'from'],
+    ['orders', 'FINAL OUTPUT', 'from'],
+  ]);
+});
+
+test('parses quoted source names containing spaces and SQL keywords', () => {
+  const result = parseValidSql(
+    'SELECT "from ignored" FROM "sales"."orders from archive" JOIN `join` USING (id)',
+  );
+
+  assert.deepEqual(edgeList(result), [
+    ['sales.orders from archive', 'FINAL OUTPUT', 'from'],
+    ['join', 'FINAL OUTPUT', 'inner'],
+  ]);
+  assert.deepEqual(result.edges[1].joinColumns, ['id']);
+});
+
+test('traces real relation and filter subqueries', () => {
+  const result = parseValidSql(`
+    SELECT q.id
+    FROM (SELECT id FROM raw_orders WHERE note = 'close ) here') AS q
+    WHERE EXISTS (SELECT 1 FROM payments p WHERE p.order_id = q.id)
+  `);
+
+  assert.deepEqual(edgeList(result), [
+    ['raw_orders', '__subquery_0', 'from'],
+    ['__subquery_1', 'FINAL OUTPUT', 'filter'],
+    ['payments', '__subquery_1', 'from'],
+    ['__subquery_0', 'FINAL OUTPUT', 'from'],
+  ]);
+});
+
+test('recognizes dbt ref and source with their original node types', () => {
+  const result = parseValidSql(`
+    {{ config(materialized='view') }}
+    SELECT o.id
+    FROM {{ ref('analytics', 'orders') }} AS o
+    LEFT JOIN {{ source('billing', 'payments') }} AS p ON o.id = p.order_id
+  `);
+
+  assert.deepEqual(edgeList(result), [
+    ['orders', 'FINAL OUTPUT', 'from'],
+    ['billing.payments', 'FINAL OUTPUT', 'left'],
+  ]);
+  assert.deepEqual(result.nodes.map(({ id, kind }) => [id, kind]), [
+    ['orders', 'model'],
+    ['billing.payments', 'source'],
+    ['FINAL OUTPUT', 'output'],
+  ]);
+  assert.equal(result.edges[1].condition, 'o.id = p.order_id');
+});
