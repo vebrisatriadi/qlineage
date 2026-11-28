@@ -80,9 +80,10 @@ export async function saveWorkspace(snapshot: WorkspaceSnapshot) {
   const database = await openDatabase();
   try {
     await new Promise<void>((resolve, reject) => {
-      const request = database.transaction(storeName, 'readwrite').objectStore(storeName).put(snapshot, snapshotKey);
-      request.onsuccess = () => resolve();
-      request.onerror = () => reject(request.error);
+      const transaction = database.transaction(storeName, 'readwrite');
+      transaction.oncomplete = () => resolve();
+      transaction.onabort = () => reject(transaction.error);
+      transaction.objectStore(storeName).put(snapshot, snapshotKey);
     });
   } finally {
     database.close();

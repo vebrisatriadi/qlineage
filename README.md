@@ -101,7 +101,9 @@ The parser and visualizer run on the client. Browser persistence only stores the
 
 | Path | Responsibility |
 | --- | --- |
-| [`app/page.tsx`](app/page.tsx) | Workspace state, graph canvas, inspector, and export flow. |
+| [`app/page.tsx`](app/page.tsx) | Workspace entry page and search metadata. |
+| [`app/Workspace.tsx`](app/Workspace.tsx) | Workspace state, graph canvas, inspector, and export flow. |
+| [`app/guide/page.tsx`](app/guide/page.tsx) | Public SQL lineage guide. |
 | [`app/lib/sql-parser.ts`](app/lib/sql-parser.ts) | Client-side SQL validation and lineage parsing. |
 | [`app/components/SqlEditor.tsx`](app/components/SqlEditor.tsx) | CodeMirror editor, syntax highlighting, folding, import, validation, and SQL jump-to behavior. |
 | [`app/components/SqlComparison.tsx`](app/components/SqlComparison.tsx) | Client-side baseline-versus-revision comparison modal. |

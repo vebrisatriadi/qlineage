@@ -3,11 +3,7 @@ import { siteUrl } from './lib/site-url';
 
 export default function sitemap(): MetadataRoute.Sitemap {
   return [
-    {
-      url: siteUrl,
-      lastModified: new Date(),
-      changeFrequency: 'weekly',
-      priority: 1,
-    },
+    { url: siteUrl },
+    { url: new URL('/guide', siteUrl).href },
   ];
 }
