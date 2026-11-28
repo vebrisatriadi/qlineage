@@ -3,8 +3,6 @@ export type JoinKind = 'from' | 'filter' | 'left' | 'inner' | 'cross' | 'right' 
 
 export type ColumnInfo = {
   name: string;
-  type: string;
-  inferred: boolean;
 };
 
 export type ProjectionInput = { parts: string[] };

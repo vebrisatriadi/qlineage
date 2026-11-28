@@ -10,7 +10,7 @@ export function pageMetadata(path: string, title: string, description: string): 
     url: '/og.png',
     width: 1200,
     height: 630,
-    alt: 'QLineage workspace showing a SQL query and its lineage graph',
+    alt: 'QLineage wordmark with an illustrated dependency graph',
   };
 
   return {

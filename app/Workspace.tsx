@@ -6,6 +6,7 @@ import { SqlComparison } from './components/SqlComparison';
 import { NodeSearch } from './components/NodeSearch';
 import { ColumnInspector } from './components/ColumnInspector';
 import { traceColumn } from './lib/column-lineage';
+import { exampleSql } from './lib/example-sql';
 import type { ColumnLineage } from './lib/column-lineage';
 import { frameGraph, traceDependencies } from './lib/graph';
 import type { GraphBounds } from './lib/graph';
@@ -15,23 +16,6 @@ import { breakableIdentifier, kindLabel } from './lib/lineage-types';
 import { downloadWorkspaceBackup, loadWorkspace, parseWorkspaceSnapshot, saveWorkspace } from './lib/workspace-storage';
 import type { FlowEdge, FlowNode, JoinKind, NodeKind, ParseResult } from './lib/lineage-types';
 import type { GraphViewport, WorkspaceLayout } from './lib/workspace-storage';
-
-const exampleSql = `WITH paid_orders AS (
-  SELECT customer_id, SUM(amount) AS gross_revenue
-  FROM sales.orders
-  WHERE status = 'paid'
-  GROUP BY customer_id
-),
-refunds_by_customer AS (
-  SELECT customer_id, SUM(amount) AS refund_total
-  FROM sales.refunds
-  GROUP BY customer_id
-)
-SELECT
-  o.customer_id,
-  o.gross_revenue - COALESCE(r.refund_total, 0) AS net_revenue
-FROM paid_orders AS o
-LEFT JOIN refunds_by_customer AS r ON o.customer_id = r.customer_id;`;
 
 const defaultZoom = 0.78;
 const normalMinZoom = 0.4;
@@ -70,6 +54,9 @@ type CanvasProps = {
   viewportRequest: ViewportRequest | null;
   onLayoutChange: (layout: WorkspaceLayout) => void;
   onExportWorkspace: () => void;
+  onShare: () => void;
+  graphTools: React.ReactNode;
+  themeControl: React.ReactNode;
   hasDraft: boolean;
   onTryExample?: () => void;
   columnLineage: ColumnLineage | null;
@@ -144,7 +131,7 @@ async function exportLineage(nodes: FlowNode[], edges: FlowEdge[], width: number
 
 const Canvas = memo(function Canvas({
   result, selected, onSelect, onInspectWithKeyboard, onHighlightInSql, multiSelected, setMultiSelected, matchingIds,
-  initialLayout, viewportRequest, onLayoutChange, onExportWorkspace, hasDraft, onTryExample,
+  initialLayout, viewportRequest, onLayoutChange, onExportWorkspace, onShare, graphTools, themeControl, hasDraft, onTryExample,
   columnLineage, onClearColumn,
 }: CanvasProps) {
   const [viewport, setViewport] = useState(() =>
@@ -491,30 +478,38 @@ const Canvas = memo(function Canvas({
   };
   return <section className="canvas-shell" id="lineage-graph" tabIndex={-1} aria-label="SQL lineage graph">
     <div className="canvas-toolbar">
-      <div className="canvas-history-actions">
-        <button className="history-button" onClick={handleUndo} disabled={undoStack.length === 0} title="Undo node move (Ctrl+Z / Cmd+Z)" aria-label="Undo node move"><span aria-hidden="true">↺</span> Undo</button>
-        <button className="history-button" onClick={handleRedo} disabled={redoStack.length === 0} title="Redo node move (Ctrl+Y / Cmd+Shift+Z)" aria-label="Redo node move"><span aria-hidden="true">↻</span> Redo</button>
-        <button className={`history-button impact-button ${traceActive ? 'active' : ''}`} onClick={() => { onClearColumn(); setImpactTrace(!traceActive); }} disabled={!selected} title={selected ? 'Highlight every upstream and downstream dependency' : 'Select one node to trace its impact'} aria-pressed={traceActive}><span aria-hidden="true">◎</span> Trace</button>
-        <button className="history-button backup-button" onClick={onExportWorkspace} title="Download this workspace as a JSON backup" aria-label="Download workspace backup"><span aria-hidden="true">↓</span> Backup</button>
-      </div>
-      <div
-        className="export-actions"
-        onKeyDown={(event) => {
-          if (showExportMenu && event.key === 'Escape') closeExportMenu();
-        }}
-        onBlur={(event) => {
-          if (!event.currentTarget.contains(event.relatedTarget)) setShowExportMenu(false);
-        }}
-      >
-        <button ref={exportButton} type="button" className="export-button" onClick={() => setShowExportMenu((open) => !open)} aria-expanded={showExportMenu} aria-controls="export-formats">Export <b aria-hidden="true">⌄</b></button>
-        <div className="export-menu" id="export-formats" hidden={!showExportMenu}>
-          {(['svg', 'png', 'jpg'] as const).map((format) => (
-            <button key={format} type="button" onClick={() => {
-              closeExportMenu();
-              void exportLineage(positionedNodes, result.edges, maxX, maxY, format);
-            }}>{format.toUpperCase()}</button>
-          ))}
+      <div className="canvas-tools">{graphTools}</div>
+      <div className="canvas-toolbar-actions">
+        <div className="canvas-history-actions">
+          <button className="history-button" onClick={handleUndo} disabled={undoStack.length === 0} title="Undo node move (Ctrl+Z / Cmd+Z)" aria-label="Undo node move"><span aria-hidden="true">↺</span> Undo</button>
+          <button className="history-button" onClick={handleRedo} disabled={redoStack.length === 0} title="Redo node move (Ctrl+Y / Cmd+Shift+Z)" aria-label="Redo node move"><span aria-hidden="true">↻</span> Redo</button>
+          <button className={`history-button impact-button ${traceActive ? 'active' : ''}`} onClick={() => { onClearColumn(); setImpactTrace(!traceActive); }} disabled={!selected} title={selected ? 'Highlight every upstream and downstream dependency' : 'Select one node to trace its impact'} aria-pressed={traceActive}><span aria-hidden="true">◎</span> Trace</button>
+          <button className="history-button backup-button" onClick={onExportWorkspace} title="Download this workspace as a JSON backup" aria-label="Download workspace backup"><span aria-hidden="true">↓</span> Backup</button>
         </div>
+        <div
+          className="export-actions"
+          onKeyDown={(event) => {
+            if (showExportMenu && event.key === 'Escape') closeExportMenu();
+          }}
+          onBlur={(event) => {
+            if (!event.currentTarget.contains(event.relatedTarget)) setShowExportMenu(false);
+          }}
+        >
+          <button ref={exportButton} type="button" className="export-button" onClick={() => setShowExportMenu((open) => !open)} aria-expanded={showExportMenu} aria-controls="export-formats">Export <b aria-hidden="true">⌄</b></button>
+          <div className="export-menu" id="export-formats" hidden={!showExportMenu}>
+            {(['svg', 'png', 'jpg'] as const).map((format) => (
+              <button key={format} type="button" onClick={() => {
+                closeExportMenu();
+                void exportLineage(positionedNodes, result.edges, maxX, maxY, format);
+              }}>{format.toUpperCase()}</button>
+            ))}
+            <button type="button" onClick={() => {
+              closeExportMenu();
+              onShare();
+            }}>Share QLineage</button>
+          </div>
+        </div>
+        {themeControl}
       </div>
     </div>
     <div className="canvas" ref={canvasRef} onWheel={zoomWithWheel} onMouseDown={startDrag} onMouseMove={moveDrag} onMouseUp={endDrag} onMouseLeave={endDrag} onTouchStart={(event) => { const touch = event.touches[0]; if (touch && !(event.target as HTMLElement).closest('.flow-node,button')) { activeFraming.current = null; drag.current = { x: touch.clientX, y: touch.clientY, ox: viewportRef.current.offset.x, oy: viewportRef.current.offset.y, moved: false }; } }} onTouchMove={(event) => { const touch = event.touches[0]; if (touch && drag.current) { if (!drag.current.moved && Math.hypot(touch.clientX - drag.current.x, touch.clientY - drag.current.y) > 3) drag.current.moved = true; scheduleViewport({ ...viewportRef.current, offset: { x: drag.current.ox + touch.clientX - drag.current.x, y: drag.current.oy + touch.clientY - drag.current.y } }); } }} onTouchEnd={endDrag}>
@@ -646,6 +641,19 @@ const Canvas = memo(function Canvas({
   </section>;
 });
 
+function ColumnPreview({ fields }: { fields: FlowNode['fields'] }) {
+  if (!fields.length) return <p className="field-empty">No column references found in this SQL.</p>;
+
+  return (
+    <div className="field-list">
+      {fields.slice(0, 8).map(({ name }, index) => (
+        <div key={index}><code title={name}>{name}</code></div>
+      ))}
+      {fields.length > 8 && <small>+{fields.length - 8} more columns</small>}
+    </div>
+  );
+}
+
 const UpstreamDependencies = memo(function UpstreamDependencies({ edges, nodes, onSelect }: { edges: FlowEdge[]; nodes: FlowNode[]; onSelect: (id: string) => void }) {
   const nodeById = useMemo(() => new Map(nodes.map((node) => [node.id, node])), [nodes]);
   const nonRecursiveEdges = useMemo(() => edges.filter((e) => e.kind !== 'recursive'), [edges]);
@@ -657,11 +665,10 @@ const UpstreamDependencies = memo(function UpstreamDependencies({ edges, nodes, 
         if (!node) return null;
         return <div className="dependency-card" key={edge.id}>
           <button onClick={() => onSelect(edge.from)}><i className={`mini-icon ${node.isRecursive ? 'recursive' : node.kind}`}>↳</i><span><strong>{node.label}</strong><small>{edge.kind === 'from' ? 'Direct source' : edge.kind === 'filter' ? 'Filter subquery' : `${edge.kind.toUpperCase()} JOIN`}</small>{edge.joinColumns?.length ? <em className="dependency-join-fields">⋈ {edge.joinColumns.join(' · ')}</em> : null}</span><b>›</b></button>
-          {node.fields.length ? <div className="field-list">{node.fields.slice(0, 8).map((field) => <div key={`${node.id}-${field.name}`}><code>{field.name}</code><span className={field.inferred ? '' : 'unknown'}>{field.type}</span></div>)}{node.fields.length > 8 && <small>+{node.fields.length - 8} more columns</small>}</div> : <p className="field-empty">Schema information is not available in this SQL.</p>}
+          <ColumnPreview fields={node.fields} />
         </div>;
       }) : <p className="empty-state">This is an origin node.</p>}
     </div>
-    <p className="type-note">Types are inferred from SQL expressions; <b>UNKNOWN</b> requires a schema or dbt manifest.</p>
   </section>;
 });
 
@@ -789,21 +796,13 @@ export default function Workspace() {
     window.localStorage.setItem('qlineage-theme', current ? 'light' : 'dark');
     return !current;
   });
-  const openGuide = (event: ReactMouseEvent<HTMLAnchorElement>) => {
-    if (!workspaceLoaded || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-    const href = event.currentTarget.href;
-    event.preventDefault();
-    void saveDraft().then(
-      () => window.location.assign(href),
-      () => window.location.assign(href),
-    );
-  };
   const shareWorkspace = async () => {
-    const shareData = { title: 'QLineage SQL Lineage Visualizer', text: 'Map SQL, CTE, dbt, join, and column dependencies with QLineage.', url: window.location.href };
+    const url = new URL('/', window.location.origin).href;
+    const shareData = { title: 'QLineage SQL Lineage Visualizer', text: 'Map SQL, CTE, dbt, join, and column dependencies with QLineage.', url };
     try {
       if (navigator.share) await navigator.share(shareData);
       else {
-        await navigator.clipboard.writeText(window.location.href);
+        await navigator.clipboard.writeText(url);
         setNotice('Share link copied');
         setTimeout(() => setNotice(''), 2400);
       }
@@ -871,27 +870,20 @@ export default function Workspace() {
     setShowInspector(false);
     focusWorkspaceControl('open-inspector');
   };
+  const openEditor = () => {
+    setShowEditor(true);
+    if (window.matchMedia('(max-width: 860px)').matches) setShowInspector(false);
+    focusWorkspaceControl('sql-editor-heading');
+  };
+
+  const openInspector = () => {
+    setShowInspector(true);
+    if (window.matchMedia('(max-width: 860px)').matches) setShowEditor(false);
+    focusWorkspaceControl('inspector-heading');
+  };
 
   return <div className={`app-shell ${darkMode ? 'theme-dark' : ''}`}>
-    <a className="skip-link" href="#workspace">Skip to the workspace</a>
-    <header className="topbar">
-      <a className="brand" href="#workspace">
-        <span className="brand-mark" aria-hidden="true"><i /><i /><i /></span>
-        <strong>QLineage</strong>
-      </a>
-      <nav className="main-nav" aria-label="Product information">
-        <a href="/guide#overview" onClick={openGuide}>Overview</a>
-        <a href="/guide#features" onClick={openGuide}>Features</a>
-        <a href="/guide#workflow" onClick={openGuide}>How it works</a>
-        <a href="/guide#contact" onClick={openGuide}>Contact</a>
-      </nav>
-      <div className="header-actions">
-        <a className="mobile-guide-link" href="/guide" onClick={openGuide}>Guide</a>
-        <NodeSearch query={query} results={searchResults} disabled={!result.nodes.length} onChange={setQuery} onSelect={selectSearchResult} />
-        <button className="theme-toggle" onClick={shareWorkspace} aria-label="Share QLineage" title="Share QLineage"><span aria-hidden="true">↗</span></button>
-        <button className="theme-toggle" onClick={toggleDarkMode} aria-label="Dark mode" title={darkMode ? 'Light mode' : 'Dark mode'} aria-pressed={darkMode}><span aria-hidden="true">{darkMode ? '☀' : '☾'}</span></button>
-      </div>
-    </header>
+    <a className="skip-link" href="#lineage-graph">Skip to the lineage graph</a>
     <main id="workspace" tabIndex={-1} className={`workspace ${showEditor ? '' : 'editor-hidden'} ${showInspector ? '' : 'inspector-hidden'} ${resizing ? 'is-resizing' : ''}`} style={{ gridTemplateColumns: `${showEditor ? leftWidth : 0}px minmax(0, 1fr) ${showInspector ? rightWidth : 0}px` }} onMouseMove={resizeSidebar} onMouseUp={() => setResizing(null)} onMouseLeave={() => setResizing(null)}>
       <h1 className="sr-only">QLineage SQL Lineage Visualizer</h1>
       <SqlEditor value={sql} darkMode={darkMode} validationErrors={validationErrors} sqlWarnings={sqlWarnings} onChange={(value) => { setSql(value); setSqlWarnings(findSelectStarWarnings(value)); if (validationErrors.length) setValidationErrors([]); }} onUpload={upload} onVisualize={visualize} onCompare={() => setShowComparison(true)} onHide={() => {
@@ -899,18 +891,37 @@ export default function Workspace() {
         focusWorkspaceControl('open-editor');
       }} jumpTo={jumpRequest} />
       {showEditor && <div className="sidebar-resizer left" style={{ left: leftWidth - 3 }} onMouseDown={() => setResizing('left')} aria-hidden="true" />}
-      {!showEditor && <button className="open-editor sidebar-edge-icon" id="open-editor" onClick={() => {
-        setShowEditor(true);
-        if (window.matchMedia('(max-width: 860px)').matches) setShowInspector(false);
-        focusWorkspaceControl('sql-editor-heading');
-      }} aria-label="Show SQL editor" title="Show SQL editor"><span aria-hidden="true">⇥</span></button>}
-      <Canvas key={visualizeCount} result={result} selected={selectedNode?.id || ''} onSelect={handleSelectNode} onInspectWithKeyboard={inspectWithKeyboard} onHighlightInSql={jumpToSql} multiSelected={multiSelected} setMultiSelected={setMultiSelected} matchingIds={matchingIds} initialLayout={workspaceLayout} viewportRequest={viewportRequest} hasDraft={Boolean(sql.trim())} onTryExample={tryExample} columnLineage={columnLineage} onClearColumn={clearColumn} onLayoutChange={updateWorkspaceLayout} onExportWorkspace={() => { downloadWorkspaceBackup({ version: 1, sql, parsedSql, layout: workspaceLayout, savedAt: Date.now() }); setNotice('Workspace backup downloaded'); setTimeout(() => setNotice(''), 2400); }} />
+      <Canvas
+        key={visualizeCount}
+        result={result}
+        selected={selectedNode?.id || ''}
+        onSelect={handleSelectNode}
+        onInspectWithKeyboard={inspectWithKeyboard}
+        onHighlightInSql={jumpToSql}
+        multiSelected={multiSelected}
+        setMultiSelected={setMultiSelected}
+        matchingIds={matchingIds}
+        initialLayout={workspaceLayout}
+        viewportRequest={viewportRequest}
+        hasDraft={Boolean(sql.trim())}
+        onTryExample={tryExample}
+        columnLineage={columnLineage}
+        onClearColumn={clearColumn}
+        onLayoutChange={updateWorkspaceLayout}
+        onExportWorkspace={() => {
+          downloadWorkspaceBackup({ version: 1, sql, parsedSql, layout: workspaceLayout, savedAt: Date.now() });
+          setNotice('Workspace backup downloaded');
+          setTimeout(() => setNotice(''), 2400);
+        }}
+        onShare={() => void shareWorkspace()}
+        graphTools={<>
+          {!showEditor && <button type="button" className="sidebar-icon-button" id="open-editor" onClick={openEditor} aria-label="Show SQL editor" title="Show SQL editor"><span aria-hidden="true">⇥</span></button>}
+          {!showInspector && <button type="button" className="sidebar-icon-button" id="open-inspector" onClick={openInspector} aria-label="Show inspector" title="Show inspector"><span aria-hidden="true">⇤</span></button>}
+          <NodeSearch query={query} results={searchResults} disabled={!result.nodes.length} onChange={setQuery} onSelect={selectSearchResult} />
+        </>}
+        themeControl={<button type="button" className="theme-toggle" onClick={toggleDarkMode} aria-label="Dark mode" title={darkMode ? 'Light mode' : 'Dark mode'} aria-pressed={darkMode}><span aria-hidden="true">{darkMode ? '☀' : '☾'}</span></button>}
+      />
       {showInspector && <div className="sidebar-resizer right" style={{ right: rightWidth - 3 }} onMouseDown={() => setResizing('right')} aria-hidden="true" />}
-      {!showInspector && <button className="open-inspector sidebar-edge-icon" id="open-inspector" onClick={() => {
-        setShowInspector(true);
-        if (window.matchMedia('(max-width: 860px)').matches) setShowEditor(false);
-        focusWorkspaceControl('inspector-heading');
-      }} aria-label="Show inspector" title="Show inspector"><span aria-hidden="true">⇤</span></button>}
       {showInspector && <aside className="inspector-panel" aria-label="Node inspector">
         {selectedNode ? (
           <>
@@ -936,14 +947,7 @@ export default function Workspace() {
                       <span><strong>{node.label}</strong><small>{kindLabel[node.kind]}</small></span>
                       <b>›</b>
                     </button>
-                    {node.fields.length ? (
-                      <div className="field-list">
-                        {node.fields.slice(0, 8).map((field) => (
-                          <div key={`${node.id}-${field.name}`}><code>{field.name}</code><span className={field.inferred ? '' : 'unknown'}>{field.type}</span></div>
-                        ))}
-                        {node.fields.length > 8 && <small>+{node.fields.length - 8} more columns</small>}
-                      </div>
-                    ) : <p className="field-empty">Schema information is not available.</p>}
+                    <ColumnPreview fields={node.fields} />
                   </div>
                 ))}
               </div>

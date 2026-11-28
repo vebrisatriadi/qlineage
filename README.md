@@ -16,7 +16,7 @@ QLineage turns a SQL statement into an interactive graph of sources, dbt referen
 | **Interactive lineage graph** | Maps sources, dbt models, CTEs, recursive CTEs, subqueries, joins, and the final output. |
 | **SQL to graph navigation** | Select a node to inspect it and jump directly to its SQL definition. |
 | **Impact tracing** | Highlights the upstream inputs and downstream consumers for the selected node. |
-| **Column context** | Shows projected fields, detected join fields, and expression-based type hints. |
+| **Column context** | Shows projected fields and detected join fields. |
 | **Column lineage** | Select a projected column to see the source columns and intermediate projections that feed its expression. |
 | **Version comparison** | Validates both SQL versions and shows before-and-after snippets for changes to filters, joins, and output expressions. |
 | **SQL guardrails** | Blocks common structural errors, including duplicate CTE names, and flags `SELECT *` as a review warning. |
@@ -44,7 +44,7 @@ npm ci
 npm run dev
 ```
 
-Open the local URL printed by Vinext, then paste SQL into the editor and select **Visualize**.
+Open the local URL printed by Vinext and select **Open workspace**. Paste SQL into the editor at `/app` and select **Visualize**.
 
 If you do not use `nvm`, install Node `24.22.1` or a compatible `24.x` release before running the commands. The supported range is `>=24.22.1 <25`.
 
@@ -64,7 +64,7 @@ QLineage recognizes common analytics-query constructs across PostgreSQL, Snowfla
 - Nested subqueries and set operations
 - Table and alias references
 - `JOIN ... ON` and `JOIN ... USING` relationships
-- Projections, aliases, aggregates, casts, and basic inferred types
+- Projections, aliases, aggregates, and casts
 - dbt `ref()` and `source()` references
 
 Select a column in **Final output columns** to trace its projection through CTEs and subqueries. Ambiguous inputs, schema-dependent wildcards, and unsupported expressions are marked unresolved. Column lineage tracks inputs to the selected expression. Use **Trace** to inspect table dependencies such as joins and filters.
@@ -101,9 +101,10 @@ The parser and visualizer run on the client. Browser persistence only stores the
 
 | Path | Responsibility |
 | --- | --- |
-| [`app/page.tsx`](app/page.tsx) | Workspace entry page and search metadata. |
+| [`app/page.tsx`](app/page.tsx) | Public landing page and product metadata. |
+| [`app/app/page.tsx`](app/app/page.tsx) | SQL workspace entry page. |
 | [`app/Workspace.tsx`](app/Workspace.tsx) | Workspace state, graph canvas, inspector, and export flow. |
-| [`app/guide/page.tsx`](app/guide/page.tsx) | Public SQL lineage guide. |
+| [`app/guide/`](app/guide/) | Public SQL lineage guides, worked examples, and troubleshooting. |
 | [`app/lib/sql-parser.ts`](app/lib/sql-parser.ts) | Client-side SQL validation and lineage parsing. |
 | [`app/components/SqlEditor.tsx`](app/components/SqlEditor.tsx) | CodeMirror editor, syntax highlighting, folding, import, validation, and SQL jump-to behavior. |
 | [`app/components/SqlComparison.tsx`](app/components/SqlComparison.tsx) | Client-side baseline-versus-revision comparison modal. |
@@ -112,7 +113,7 @@ The parser and visualizer run on the client. Browser persistence only stores the
 | [`app/lib/lineage-comparison.ts`](app/lib/lineage-comparison.ts) | Pure diff logic for nodes, relationships, and output columns. |
 | [`app/lib/sql-lint.ts`](app/lib/sql-lint.ts) | Non-blocking SQL quality warnings. |
 | [`app/lib/workspace-storage.ts`](app/lib/workspace-storage.ts) | IndexedDB persistence and JSON backup validation. |
-| [`app/globals.css`](app/globals.css) | Application layout, theming, graph, and responsive styles. |
+| [`app/app/workspace.css`](app/app/workspace.css) | Workspace layout, theming, graph, and responsive styles. |
 | [`.github/workflows/ci.yml`](.github/workflows/ci.yml) | Node 24 CI checks for linting, parser tests, and production builds. |
 
 ## Development guidelines

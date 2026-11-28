@@ -68,7 +68,7 @@ function nodeKey(node: FlowNode) {
 
 function nodesOf(result: ParseResult): ComparedItem[] {
   return result.nodes.map((node) => {
-    const fields = node.fields.map(({ name, type }) => JSON.stringify([name.toLowerCase(), type])).sort();
+    const fields = node.fields.map(({ name }) => name.toLowerCase()).sort();
     return {
       key: nodeKey(node),
       label: node.label,
@@ -138,9 +138,8 @@ function outputColumnsOf(result: ParseResult): ComparedItem[] {
     return {
       key,
       label: field.name,
-      detail: field.type,
       sql: expression,
-      signature: JSON.stringify([field.type, normalizeSql(expression)]),
+      signature: normalizeSql(expression),
     };
   });
 }

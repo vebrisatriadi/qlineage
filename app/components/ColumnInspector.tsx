@@ -21,11 +21,8 @@ export function ColumnInspector({ node, selectedIndex, lineage, onSelect, onView
     <section className="inspect-section selected-fields-section">
       <div className="section-title"><h3>{heading}</h3><span>{node.fields.length}</span></div>
       <div className="field-list selected-field-list">
-        {node.fields.map((field, index) => {
-          const content = <>
-            <code title={field.name}>{field.name}</code>
-            <span className={field.inferred ? '' : 'unknown'}>{field.type}</span>
-          </>;
+        {node.fields.map(({ name }, index) => {
+          const content = <code title={name}>{name}</code>;
           return isRoot
             ? <div key={index}>{content}</div>
             : (
@@ -35,7 +32,7 @@ export function ColumnInspector({ node, selectedIndex, lineage, onSelect, onView
             );
         })}
       </div>
-      {!isRoot && !lineage && <p className="type-note">Select a column to trace its sources.</p>}
+      {!isRoot && !lineage && <p className="column-note">Select a column to trace its sources.</p>}
       {lineage && (
         <div className="column-details" aria-live="polite">
           <h4>Column lineage</h4>
