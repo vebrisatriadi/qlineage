@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useRef } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import type { ChangeEvent } from 'react';
 import CodeMirror from '@uiw/react-codemirror';
 import { sql as sqlLanguage } from '@codemirror/lang-sql';
@@ -145,7 +145,15 @@ function findNodeRange(sql: string, node: Pick<FlowNode, 'kind' | 'label' | 'sql
 
 export function SqlEditor({ value, darkMode, validationErrors, sqlWarnings, onChange, onUpload, onVisualize, onCompare, onHide, jumpTo }: SqlEditorProps) {
   const editorView = useRef<EditorView | null>(null);
-  const editorExtensions = darkMode ? [...extensions, darkTheme, syntaxHighlighting(darkHighlight)] : extensions;
+  const isInvalid = validationErrors.length > 0;
+  const editorExtensions = useMemo(() => [
+    ...extensions,
+    ...(darkMode ? [darkTheme, syntaxHighlighting(darkHighlight)] : []),
+    ...(isInvalid ? [EditorView.contentAttributes.of({
+      'aria-invalid': 'true',
+      'aria-describedby': 'sql-editor-errors',
+    })] : []),
+  ], [darkMode, isInvalid]);
   useEffect(() => {
     if (!jumpTo || !editorView.current) return;
     const frame = window.requestAnimationFrame(() => {
@@ -161,10 +169,10 @@ export function SqlEditor({ value, darkMode, validationErrors, sqlWarnings, onCh
     });
     return () => window.cancelAnimationFrame(frame);
   }, [jumpTo]);
-  return <aside className="editor-panel">
-    <div className="panel-head"><div><span className="eyebrow">QUERY INPUT</span><h1>SQL Lineage Workspace</h1></div><div className="editor-head-actions"><button className="compare-button" onClick={onCompare}>Compare</button><button className="sidebar-icon-button" onClick={onHide} aria-label="Hide SQL editor" title="Hide SQL editor"><span aria-hidden="true">⇤</span></button></div></div>
+  return <aside className="editor-panel" aria-labelledby="sql-editor-heading">
+    <div className="panel-head"><h2 id="sql-editor-heading" tabIndex={-1}>SQL editor</h2><div className="editor-head-actions"><button className="compare-button" onClick={onCompare}>Compare</button><button className="sidebar-icon-button" onClick={onHide} aria-label="Hide SQL editor" title="Hide SQL editor"><span aria-hidden="true">⇤</span></button></div></div>
     <div className="code-wrap"><CodeMirror value={value} width="100%" height="100%" extensions={editorExtensions} basicSetup={{ lineNumbers: true, highlightActiveLine: true, bracketMatching: true, closeBrackets: true, autocompletion: true, foldGutter: true }} onCreateEditor={(view) => { editorView.current = view; }} onChange={onChange} /></div>
-    {validationErrors.length > 0 && <div className="validation-errors" role="alert"><strong>Invalid SQL</strong>{validationErrors.map((error) => <p key={error}>• {error}</p>)}</div>}
+    {isInvalid && <div className="validation-errors" id="sql-editor-errors" role="alert"><strong>Invalid SQL</strong>{validationErrors.map((error) => <p key={error}>• {error}</p>)}</div>}
     {sqlWarnings.length > 0 && <div className="sql-warnings" role="status"><strong>Review wildcard selection</strong>{sqlWarnings.map((warning) => <p key={warning}>• {warning}</p>)}</div>}
     <div className="editor-footer"><label className="upload-button">Import file<input type="file" accept=".sql,.json,application/json" onChange={onUpload} /></label><button className={`run-button ${validationErrors.length ? 'has-errors' : ''}`} onClick={onVisualize} title="Visualize (Cmd/Ctrl + Enter)" aria-keyshortcuts="Meta+Enter Control+Enter">Visualize</button></div>
   </aside>;

@@ -1,0 +1,117 @@
+.guide-page {
+  height: 100dvh;
+  overflow: auto;
+  line-height: 1.65;
+}
+
+.guide-banner {
+  background: var(--panel);
+  border-bottom: 1px solid var(--line);
+}
+
+.guide-banner > div,
+.guide-article {
+  width: min(48rem, calc(100% - 2rem));
+  margin-inline: auto;
+}
+
+.guide-banner > div {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: .5rem 1.5rem;
+  padding-block: .875rem;
+}
+
+.guide-article {
+  padding-block: clamp(1.75rem, 6vw, 4rem);
+  overflow-wrap: anywhere;
+}
+
+.guide-article h1,
+.guide-article h2 {
+  font-family: Georgia, serif;
+  line-height: 1.2;
+}
+
+.guide-article h1 {
+  font-size: clamp(2rem, 6vw, 3.5rem);
+}
+
+.guide-intro {
+  margin-block: .875rem 1.5rem;
+  font-size: 1.125rem;
+  max-width: 38rem;
+}
+
+.guide-article nav ul {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .375rem 1rem;
+  padding: .75rem 1rem;
+  border: 1px solid var(--line);
+  border-radius: .5rem;
+  background: var(--panel);
+}
+
+.guide-article nav a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 2rem;
+}
+
+.guide-banner a:not(.brand),
+.guide-article a {
+  color: var(--green-deep);
+  text-decoration: underline;
+  text-underline-offset: .18em;
+}
+
+.guide-article section {
+  padding-block: 1.5rem;
+  border-bottom: 1px solid var(--line);
+  scroll-margin-top: 1rem;
+}
+
+.guide-article section h2 {
+  font-size: clamp(1.375rem, 3vw, 1.75rem);
+  margin-bottom: .75rem;
+}
+
+.guide-article p + p {
+  margin-top: .75rem;
+}
+
+.guide-features-list,
+.workflow-steps {
+  padding-inline-start: 1.5rem;
+  margin-block: .875rem;
+}
+
+.guide-features-list { list-style: disc; }
+.workflow-steps { list-style: decimal; }
+.workflow-steps li + li { margin-top: .75rem; }
+.workflow-steps strong { display: block; }
+
+.feature-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(12rem, 100%), 1fr));
+  gap: .75rem;
+  margin-top: 1rem;
+}
+
+.feature-card {
+  display: grid;
+  align-content: start;
+  gap: .375rem;
+  padding: 1rem;
+  border: 1px solid var(--line);
+  border-radius: .5rem;
+  background: var(--panel);
+}
+
+.contact-email {
+  display: inline-block;
+  margin-block: .75rem;
+}
