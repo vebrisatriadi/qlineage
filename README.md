@@ -17,7 +17,8 @@ QLineage turns a SQL statement into an interactive graph of sources, dbt referen
 | **SQL to graph navigation** | Select a node to inspect it and jump directly to its SQL definition. |
 | **Impact tracing** | Highlights the upstream inputs and downstream consumers for the selected node. |
 | **Column context** | Shows projected fields, detected join fields, and expression-based type hints. |
-| **Version comparison** | Compares two SQL versions for node, relationship, and output-column changes. |
+| **Column lineage** | Select a projected column to see the source columns and intermediate projections that feed its expression. |
+| **Version comparison** | Validates both SQL versions and shows before-and-after snippets for changes to filters, joins, and output expressions. |
 | **SQL guardrails** | Blocks common structural errors, including duplicate CTE names, and flags `SELECT *` as a review warning. |
 | **Workspace recovery** | Saves the latest workspace locally and supports portable JSON backups. |
 | **Shareable output** | Exports the graph as SVG, PNG, or JPG for design docs and pull requests. |
@@ -49,10 +50,10 @@ If you do not use `nvm`, install Node `24.22.1` or a compatible `24.x` release b
 
 ## Daily workflow
 
-1. **Add SQL** — paste a query or import a `.sql` file.
+1. **Add SQL** — paste a query, import a `.sql` file, or choose **Try an example** in an empty workspace.
 2. **Visualize** — QLineage validates the input and renders the dependency graph.
-3. **Explore** — select a node to inspect columns and joins, or enable **Trace** to show its upstream and downstream dependencies.
-4. **Review a change** — choose **Compare**, provide baseline and revised SQL, then inspect structural differences before replacing a query.
+3. **Explore** — choose a search result to center its node, or select **Fit** to frame the full graph. Inspect columns and joins on the selected node, and enable **Trace** to show its upstream and downstream dependencies.
+4. **Review a change** — choose **Compare**, provide baseline and revised SQL, then review the changed filters, joins, expressions, and nodes before replacing a query.
 5. **Save the result** — export an image for documentation or download a JSON backup to restore the editable workspace later.
 
 ## Supported SQL patterns
@@ -66,6 +67,8 @@ QLineage recognizes common analytics-query constructs across PostgreSQL, Snowfla
 - Projections, aliases, aggregates, casts, and basic inferred types
 - dbt `ref()` and `source()` references
 
+Select a column in **Final output columns** to trace its projection through CTEs and subqueries. Ambiguous inputs, schema-dependent wildcards, and unsupported expressions are marked unresolved. Column lineage tracks inputs to the selected expression. Use **Trace** to inspect table dependencies such as joins and filters.
+
 It is a structural analyzer rather than a database compiler. Generated SQL, macros with runtime branches, stored procedures, temporary objects, schema-derived wildcard columns, and vendor-specific syntax can require confirmation in the warehouse, dbt manifest, catalog, or test suite.
 
 ## Commands
@@ -74,6 +77,7 @@ It is a structural analyzer rather than a database compiler. Generated SQL, macr
 | --- | --- |
 | `npm run dev` | Run the local development server. |
 | `npm run lint` | Check the source with ESLint. |
+| `npm test` | Run SQL parser regression tests. |
 | `npm run build` | Build the production Vinext bundle. |
 | `npm run start` | Serve the production bundle after building. |
 | `npm run deploy` | Build and deploy with Wrangler using `dist/server/wrangler.json`. |
@@ -97,7 +101,8 @@ The parser and visualizer run on the client. Browser persistence only stores the
 
 | Path | Responsibility |
 | --- | --- |
-| [`app/page.tsx`](app/page.tsx) | Workspace state, SQL parsing orchestration, graph canvas, inspector, and export flow. |
+| [`app/page.tsx`](app/page.tsx) | Workspace state, graph canvas, inspector, and export flow. |
+| [`app/lib/sql-parser.ts`](app/lib/sql-parser.ts) | Client-side SQL validation and lineage parsing. |
 | [`app/components/SqlEditor.tsx`](app/components/SqlEditor.tsx) | CodeMirror editor, syntax highlighting, folding, import, validation, and SQL jump-to behavior. |
 | [`app/components/SqlComparison.tsx`](app/components/SqlComparison.tsx) | Client-side baseline-versus-revision comparison modal. |
 | [`app/lib/lineage-types.ts`](app/lib/lineage-types.ts) | Shared node, edge, and column contracts. |
@@ -106,19 +111,19 @@ The parser and visualizer run on the client. Browser persistence only stores the
 | [`app/lib/sql-lint.ts`](app/lib/sql-lint.ts) | Non-blocking SQL quality warnings. |
 | [`app/lib/workspace-storage.ts`](app/lib/workspace-storage.ts) | IndexedDB persistence and JSON backup validation. |
 | [`app/globals.css`](app/globals.css) | Application layout, theming, graph, and responsive styles. |
-| [`.github/workflows/ci.yml`](.github/workflows/ci.yml) | Node 24 CI checks for linting and production builds. |
+| [`.github/workflows/ci.yml`](.github/workflows/ci.yml) | Node 24 CI checks for linting, parser tests, and production builds. |
 
 ## Development guidelines
 
-- Keep parsing deterministic and client-side. Add parser behavior beside the existing helpers until it can be extracted as one tested unit.
+- Keep parsing deterministic and client-side. Cover new parser behavior with regression tests.
 - Keep shared data contracts in `app/lib/lineage-types.ts`; avoid redefining node or edge shapes in components.
 - Keep editor-specific browser behavior in `SqlEditor` and graph calculations in `app/lib`.
-- Run `npm run lint` and `npm run build` before opening a pull request.
+- Run `npm run lint`, `npm test`, and `npm run build` before opening a pull request.
 - Preserve the privacy model: a new feature must not upload submitted SQL by default.
 
 ## CI
 
-Every pull request and push to `main` or a `codex/*` branch runs `npm ci`, `npm run lint`, and `npm run build` on the Node version pinned in `.nvmrc`.
+Every pull request and push to `main` or a `codex/*` branch runs `npm ci`, `npm run lint`, `npm test`, and `npm run build` on the Node version pinned in `.nvmrc`.
 
 ## License
 

@@ -1,0 +1,96 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { compareSqlVersions } from '../app/lib/lineage-comparison.ts';
+
+function compare(baselineSql, nextSql) {
+  const result = compareSqlVersions(baselineSql, nextSql);
+  assert.deepEqual(result.baselineErrors, []);
+  assert.deepEqual(result.nextErrors, []);
+  return result.comparison;
+}
+
+test('ignores comments, unquoted casing, and whitespace around SQL tokens', () => {
+  const result = compare(
+    "SELECT a.id FROM orders a LEFT JOIN refunds b ON a.id=b.id WHERE a.status='OPEN'",
+    "select A.ID from ORDERS A /* join note */ left join REFUNDS B on A.ID = B.ID where A.STATUS = 'OPEN';",
+  );
+  assert.deepEqual(result, { nodes: [], relationships: [], filters: [], outputColumns: [] });
+});
+
+test('preserves case, repeated spaces, and escaped quotes inside filter literals', () => {
+  const before = "WHERE status = 'OPEN' AND note = 'It''s  paid'";
+  const after = "WHERE status = 'open' AND note = 'It''s paid'";
+  const result = compare('SELECT id FROM orders ' + before, 'SELECT id FROM orders ' + after);
+  assert.equal(result.nodes[0].type, 'modified');
+  assert.deepEqual(result.filters.map(({ label, type, before, after }) => ({ label, type, before, after })), [
+    { label: 'FINAL OUTPUT · WHERE', type: 'modified', before, after },
+  ]);
+});
+
+test('preserves dollar-quoted filter values and keeps nested filters in their scopes', () => {
+  const before = 'WITH paid AS (SELECT id FROM orders WHERE status = $state$OPEN -- note$state$) SELECT id FROM paid';
+  const result = compare(before, before.replace('OPEN', 'open'));
+  assert.equal(result.filters.length, 1);
+  assert.equal(result.filters[0].label, 'paid · WHERE');
+  assert.equal(result.filters[0].after, 'WHERE status = $state$open -- note$state$');
+});
+
+test('shows full join predicates and join type, including SQL keywords inside strings', () => {
+  const before = "SELECT o.id FROM orders o LEFT OUTER JOIN refunds r ON COALESCE(r.memo, 'where') = 'JOIN' AND o.id = r.id WHERE o.active = true";
+  const after = before.replace('LEFT OUTER JOIN', 'JOIN').replace("'JOIN'", "'join'");
+  const { filters, relationships } = compare(before, after);
+  assert.deepEqual(filters, []);
+  assert.equal(relationships.length, 1);
+  assert.equal(relationships[0].before, "LEFT JOIN\nON COALESCE(r.memo, 'where') = 'JOIN' AND o.id = r.id");
+  assert.equal(relationships[0].after, "INNER JOIN\nON COALESCE(r.memo, 'where') = 'join' AND o.id = r.id");
+});
+
+test('keeps predicates for repeated joins and accepts an unaliased dbt join', () => {
+  const before = `SELECT o.id FROM orders o JOIN {{ ref('refunds') }} USING (id)
+                 LEFT JOIN {{ ref('refunds') }} r ON o.id = r.order_id`;
+  const after = before.replace('LEFT JOIN', 'RIGHT JOIN');
+  const { relationships } = compare(before, after);
+  assert.equal(relationships.length, 1);
+  assert.equal(relationships[0].before, 'INNER JOIN\nUSING (id)\n\nLEFT JOIN\nON o.id = r.order_id');
+  assert.equal(relationships[0].after, 'INNER JOIN\nUSING (id)\n\nRIGHT JOIN\nON o.id = r.order_id');
+});
+
+test('shows changed output expressions under the same alias even with the same inferred type', () => {
+  const result = compare(
+    "SELECT amount - discount AS net, 'OPEN' AS state FROM orders",
+    "SELECT amount - tax as NET, 'open' AS state FROM orders",
+  );
+  assert.deepEqual(result.outputColumns.map(({ type, before, after }) => ({ type, before, after })), [
+    { type: 'modified', before: 'amount - discount', after: 'amount - tax' },
+    { type: 'modified', before: "'OPEN'", after: "'open'" },
+  ]);
+});
+
+test('compares duplicate output aliases independently', () => {
+  const { outputColumns } = compare('SELECT 1 AS total, 2 AS total', 'SELECT 3 AS total, 4 AS total');
+  assert.deepEqual(outputColumns.map(({ before, after }) => [before, after]), [['1', '3'], ['2', '4']]);
+  assert.notEqual(outputColumns[0].id, outputColumns[1].id);
+});
+
+test('shows an added HAVING filter and a removed WHERE filter', () => {
+  const { filters } = compare(
+    'SELECT id, COUNT(*) AS total FROM orders WHERE active GROUP BY id',
+    'SELECT id, COUNT(*) AS total FROM orders GROUP BY id HAVING COUNT(*) > 1 ORDER BY id',
+  );
+  assert.deepEqual(filters.map(({ type, before, after }) => [type, before, after]), [
+    ['added', undefined, 'HAVING COUNT(*) > 1'],
+    ['removed', 'WHERE active', undefined],
+  ]);
+});
+
+test('validates both sides independently and withholds the comparison until both pass', () => {
+  const result = compareSqlVersions('SELECT FROM orders', 'SELECT a.id FROM a JOIN b');
+  assert.match(result.baselineErrors[0], /SELECT requires an output expression/);
+  assert.match(result.nextErrors[0], /JOIN requires an ON or USING clause/);
+  assert.equal(result.comparison, null);
+
+  const withEmpty = compareSqlVersions('', 'SELECT id FROM orders');
+  assert.match(withEmpty.baselineErrors[0], /cannot be empty/);
+  assert.deepEqual(withEmpty.nextErrors, []);
+  assert.equal(withEmpty.comparison, null);
+});

@@ -3,558 +3,73 @@
 import { ChangeEvent, MouseEvent as ReactMouseEvent, WheelEvent as ReactWheelEvent, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { SqlEditor } from './components/SqlEditor';
 import { SqlComparison } from './components/SqlComparison';
-import { traceDependencies } from './lib/graph';
+import { NodeSearch } from './components/NodeSearch';
+import { ColumnInspector } from './components/ColumnInspector';
+import { traceColumn } from './lib/column-lineage';
+import type { ColumnLineage } from './lib/column-lineage';
+import { frameGraph, traceDependencies } from './lib/graph';
+import type { GraphBounds } from './lib/graph';
 import { findSelectStarWarnings } from './lib/sql-lint';
+import { parseSql, validateSql } from './lib/sql-parser';
 import { breakableIdentifier, kindLabel } from './lib/lineage-types';
 import { downloadWorkspaceBackup, loadWorkspace, parseWorkspaceSnapshot, saveWorkspace } from './lib/workspace-storage';
-import type { ColumnInfo, FlowEdge, FlowNode, JoinKind, NodeKind, ParseResult } from './lib/lineage-types';
-import type { WorkspaceLayout, WorkspaceSnapshot } from './lib/workspace-storage';
+import type { FlowEdge, FlowNode, JoinKind, NodeKind, ParseResult } from './lib/lineage-types';
+import type { GraphViewport, WorkspaceLayout, WorkspaceSnapshot } from './lib/workspace-storage';
 
+const exampleSql = `WITH paid_orders AS (
+  SELECT customer_id, SUM(amount) AS gross_revenue
+  FROM sales.orders
+  WHERE status = 'paid'
+  GROUP BY customer_id
+),
+refunds_by_customer AS (
+  SELECT customer_id, SUM(amount) AS refund_total
+  FROM sales.refunds
+  GROUP BY customer_id
+)
+SELECT
+  o.customer_id,
+  o.gross_revenue - COALESCE(r.refund_total, 0) AS net_revenue
+FROM paid_orders AS o
+LEFT JOIN refunds_by_customer AS r ON o.customer_id = r.customer_id;`;
 
-function cleanName(value: string) { return value.replace(/["'`]/g, '').trim(); }
+const defaultZoom = 0.78;
+const normalMinZoom = 0.4;
+const maxZoom = 1.6;
 
-function lineNumberAt(sql: string, index: number) { return sql.slice(0, index).split('\n').length; }
-
-function maskDbtTemplate(sql: string) {
-  let output = '';
-  let index = 0;
-  while (index < sql.length) {
-    const opener = sql.slice(index, index + 2);
-    if (opener !== '{{' && opener !== '{%') {
-      output += sql[index];
-      index += 1;
-      continue;
-    }
-
-    const closers = [opener === '{{' ? '}}' : '%}'];
-    let cursor = index + 2;
-    while (cursor < sql.length && closers.length) {
-      const token = sql.slice(cursor, cursor + 2);
-      if (token === '{{' || token === '{%') {
-        closers.push(token === '{{' ? '}}' : '%}');
-        cursor += 2;
-      } else if (token === closers.at(-1)) {
-        closers.pop();
-        cursor += 2;
-      } else {
-        cursor += 1;
-      }
-    }
-    output += sql.slice(index, cursor).replace(/[^\n]/g, ' ');
-    index = cursor;
-  }
-  return output;
+function defaultViewport(width = Infinity): GraphViewport {
+  const zoom = width <= 480 ? 0.55 : width <= 860 ? 0.65 : width <= 1024 ? 0.72 : defaultZoom;
+  return { zoom, offset: { x: 18, y: 6 } };
 }
 
-function validateSql(sql: string) {
-  const errors: string[] = [];
-  const cleaned = stripSqlComments(maskDbtTemplate(sql));
-  if (!cleaned.trim()) return ['SQL cannot be empty.'];
-  if (!/\bselect\b/i.test(cleaned)) errors.push('No SELECT statement was found.');
-
-  let depth = 0, quote = '';
-  for (let index = 0; index < cleaned.length; index++) {
-    const char = cleaned[index];
-    if ((char === "'" || char === '"') && cleaned[index - 1] !== '\\') quote = quote === char ? '' : quote || char;
-    if (quote) continue;
-    if (char === '(') depth++;
-    if (char === ')') { depth--; if (depth < 0) { errors.push(`Line ${lineNumberAt(cleaned, index)}: unmatched ')' character.`); depth = 0; } }
-  }
-  if (quote) errors.push('Unterminated string literal.');
-  if (depth > 0) errors.push(`${depth} opening parenthesis${depth > 1 ? 'es are' : ' is'} not closed.`);
-
-  const danglingComma = cleaned.match(/\bselect\s*,|,\s*\bfrom\b/i);
-  if (danglingComma && danglingComma.index !== undefined) errors.push(`Line ${lineNumberAt(cleaned, danglingComma.index)}: dangling comma in the SELECT list.`);
-
-  const joinRegex = /\b(?:(natural)\s+)?(?:(left|right|full|inner|cross)\s+)?join\s+[^\s(,]+/gi;
-  let join: RegExpExecArray | null;
-  while ((join = joinRegex.exec(cleaned))) {
-    const tail = cleaned.slice(joinRegex.lastIndex, joinRegex.lastIndex + 420);
-    const clause = tail.split(/\b(?:natural\s+)?(?:left|right|full|inner|cross)?\s*join\b|\bwhere\b|\bgroup\b|\border\b|\bhaving\b|\bqualify\b|\bwindow\b|\bunion\b/i)[0];
-    if (!join[1] && join[2]?.toLowerCase() !== 'cross' && !/\b(on|using)\b/i.test(clause)) errors.push(`Line ${lineNumberAt(cleaned, join.index)}: JOIN requires an ON or USING clause.`);
-  }
-
-  if (/\bwith\b/i.test(cleaned) && !/\bwith\s+(?:recursive\s+)?(?:[\w$.-]+|"[^"]+"|`[^`]+`)(?:\s*\([^)]*\))?\s+as\s+(?:(?:not\s+)?materialized\s+)?\(/i.test(cleaned)) errors.push('A CTE after WITH must use the name AS (...) pattern.');
-  const declaredCtes = new Set<string>();
-  extractCtes(cleaned).ctes.forEach((cte) => {
-    const name = cte.name.toLowerCase();
-    if (declaredCtes.has(name)) errors.push(`Line ${lineNumberAt(cleaned, cte.start)}: duplicate CTE name \`${cte.name}\`.`);
-    declaredCtes.add(name);
-  });
-  return [...new Set(errors)].slice(0, 5);
-}
-
-function stripSqlComments(sql: string) {
-  let output = '';
-  let quote = '';
-  let lineComment = false;
-  let blockComment = false;
-
-  for (let index = 0; index < sql.length; index += 1) {
-    const char = sql[index];
-    const next = sql[index + 1];
-
-    if (lineComment) {
-      if (char === '\n') {
-        lineComment = false;
-        output += '\n';
-      } else {
-        output += ' ';
-      }
-      continue;
-    }
-
-    if (blockComment) {
-      if (char === '*' && next === '/') {
-        output += '  ';
-        index += 1;
-        blockComment = false;
-      } else {
-        output += char === '\n' ? '\n' : ' ';
-      }
-      continue;
-    }
-
-    if (quote) {
-      output += char;
-      if (char === quote && next === quote) {
-        output += next;
-        index += 1;
-      } else if (char === quote && sql[index - 1] !== '\\') {
-        quote = '';
-      }
-      continue;
-    }
-
-    if (char === '-' && next === '-') {
-      output += '  ';
-      index += 1;
-      lineComment = true;
-      continue;
-    }
-    if (char === '/' && next === '*') {
-      output += '  ';
-      index += 1;
-      blockComment = true;
-      continue;
-    }
-    if (char === "'" || char === '"' || char === '`') quote = char;
-    output += char;
-  }
-
-  return output;
-}
-
-function topLevelSelectList(sql: string) {
-  const statement = stripSqlComments(sql);
-  let depth = 0;
-  let quote = '';
-  let selectEnd = -1;
-
-  for (let index = 0; index < statement.length; index += 1) {
-    const char = statement[index];
-    const next = statement[index + 1];
-    if (quote) {
-      if (char === quote && next === quote) index += 1;
-      else if (char === quote && statement[index - 1] !== '\\') quote = '';
-      continue;
-    }
-    if (char === "'" || char === '"' || char === '`') { quote = char; continue; }
-    if (char === '(') { depth += 1; continue; }
-    if (char === ')') { depth = Math.max(0, depth - 1); continue; }
-    if (depth !== 0) continue;
-
-    if (selectEnd < 0 && statement.slice(index).match(/^select\b/i)) {
-      selectEnd = index + 6;
-      index += 5;
-      continue;
-    }
-    if (selectEnd >= 0 && statement.slice(index).match(/^from\b/i)) return statement.slice(selectEnd, index);
-  }
-  return selectEnd >= 0 ? statement.slice(selectEnd).replace(/;\s*$/, '') : '';
-}
-
-function topLevelSetBranches(sql: string) {
-  const statement = stripSqlComments(sql);
-  const branches: string[] = [];
-  let depth = 0;
-  let quote = '';
-  let start = 0;
-
-  for (let index = 0; index < statement.length; index += 1) {
-    const char = statement[index];
-    const next = statement[index + 1];
-    if (quote) {
-      if (char === quote && next === quote) index += 1;
-      else if (char === quote && statement[index - 1] !== '\\') quote = '';
-      continue;
-    }
-    if (char === "'" || char === '"' || char === '`') { quote = char; continue; }
-    if (char === '(') { depth += 1; continue; }
-    if (char === ')') { depth = Math.max(0, depth - 1); continue; }
-    if (depth !== 0) continue;
-
-    const operator = statement.slice(index).match(/^(union|intersect|except)\b(?:\s+(?:all|distinct)\b)?/i);
-    if (!operator) continue;
-    const branch = statement.slice(start, index).trim();
-    if (branch) branches.push(branch);
-    index += operator[0].length - 1;
-    start = index + 1;
-  }
-
-  const lastBranch = statement.slice(start).trim();
-  if (lastBranch) branches.push(lastBranch);
-  return branches.length ? branches : [statement];
-}
-
-function splitSelectExpressions(selectList: string) {
-  const expressions: string[] = [];
-  let depth = 0, quote = '', start = 0;
-  for (let i = 0; i <= selectList.length; i++) {
-    const char = selectList[i] || ',';
-    if ((char === "'" || char === '"' || char === '`') && selectList[i - 1] !== '\\') quote = quote === char ? '' : quote || char;
-    if (quote) continue;
-    if (char === '(') depth++;
-    if (char === ')') depth--;
-    if (char === ',' && depth === 0) { expressions.push(selectList.slice(start, i).trim()); start = i + 1; }
-  }
-  return expressions.filter(Boolean);
-}
-
-function unqualifiedProjectionColumns(selectList: string) {
-  const keywords = new Set(['all', 'as', 'asc', 'case', 'current_date', 'current_timestamp', 'date', 'decimal', 'desc', 'distinct', 'else', 'end', 'false', 'float', 'following', 'int', 'integer', 'interval', 'null', 'numeric', 'over', 'partition', 'preceding', 'rows', 'string', 'struct', 'then', 'timestamp', 'true', 'unbounded', 'when']);
-  const names = new Set<string>();
-  splitSelectExpressions(selectList).forEach((expression) => {
-    if (/^(?:(?:distinct|all)\s+)?\*(?:\s+(?:exclude|except|replace|rename|ilike)\b|\s*$)/i.test(expression)) { names.add('*'); return; }
-    const withoutAlias = expression.replace(/\s+as\s+(?:[\w$-]+|"[^"]+"|`[^`]+`)\s*$/i, '');
-    const sanitized = withoutAlias.replace(/'(?:''|[^'])*'/g, ' ');
-    const token = /"(?:[^"]|"")+"|`[^`]+`|\b[A-Za-z_][\w$]*\b/g;
-    let match: RegExpExecArray | null;
-    while ((match = token.exec(sanitized))) {
-      const name = cleanName(match[0]);
-      if (/^\s*\(/.test(sanitized.slice(token.lastIndex)) || keywords.has(name.toLowerCase())) continue;
-      names.add(name);
-    }
-  });
-  return [...names];
-}
-
-function selectFields(sql: string): ColumnInfo[] {
-  const selectList = topLevelSelectList(sql);
-  if (!selectList.trim()) return [];
-  return splitSelectExpressions(selectList).map((expression, index) => {
-    const alias = expression.match(/\s+as\s+([\w"`-]+)\s*$/i)?.[1];
-    const wildcard = /^(?:(?:distinct|all)\s+)?(?:[\w"`-]+\.)?\*(?:\s+(?:exclude|except|replace|rename|ilike)\b|\s*$)/i.test(expression);
-    const normalizedExpression = expression.replace(/^(?:distinct|all)\s+/i, '').replace(/^top\s*(?:\(\s*\d+\s*\)|\d+)\s+(?:percent\s+)?(?:with\s+ties\s+)?/i, '');
-    const fallback = normalizedExpression.replace(/\s+/g, ' ').split('.').pop()?.replace(/["`]/g, '').trim() || `column_${index + 1}`;
-    const name = wildcard ? '*' : cleanName(alias || fallback).replace(/\)$/, '');
-    const cast = expression.match(/::\s*([\w\s]+?)(?:\s|$|\)|,)/i)?.[1]?.trim() || expression.match(/\bcast\s*\([\s\S]*?\s+as\s+([\w\s]+?)\)/i)?.[1]?.trim();
-    let type = cast?.toUpperCase();
-    if (!type && /\bcount\s*\(/i.test(expression)) type = 'BIGINT';
-    if (!type && /\b(sum|avg)\s*\(/i.test(expression)) type = 'DECIMAL';
-    if (!type && /\bdate_trunc\s*\(/i.test(expression)) type = 'TIMESTAMP';
-    if (!type && /\b(case|coalesce)\b/i.test(expression) && /'[^']*'/.test(expression)) type = 'VARCHAR';
-    if (!type && /^\d+$/.test(expression)) type = 'INTEGER';
-    if (!type && /^\d+\.\d+$/.test(expression)) type = 'DECIMAL';
-    if (!type && /^'[^']*'$/.test(expression)) type = 'VARCHAR';
-    return { name, type: type || 'UNKNOWN', inferred: Boolean(type) };
-  });
-}
-
-function extractCtes(sql: string) {
-  const cleaned = stripSqlComments(sql.replace(/\{%-?[\s\S]*?-?%\}/g, ' ').replace(/\{\{\s*config[\s\S]*?\}\}/gi, ' '));
-  const withIndex = cleaned.search(/\bwith\b/i);
-  if (withIndex < 0) return { ctes: [] as { name: string; body: string; start: number }[], finalSql: cleaned };
-  const ctes: { name: string; body: string; start: number }[] = [];
-  let cursor = withIndex + 4;
-  const recursive = cleaned.slice(cursor).match(/^\s*recursive\b/i);
-  if (recursive) cursor += recursive[0].length;
-  while (cursor < cleaned.length) {
-    while (/[\s,]/.test(cleaned[cursor] ?? '')) cursor++;
-    const match = cleaned.slice(cursor).match(/^((?:[\w$.-]+|"[^"]+"|`[^`]+`))(?:\s*\([^)]*\))?\s+as\s+(?:(?:not\s+)?materialized\s+)?\(/i);
-    if (!match) break;
-    const name = cleanName(match[1]);
-    const open = cursor + match[0].lastIndexOf('(');
-    let depth = 1, quote = '', i = open + 1;
-    for (; i < cleaned.length && depth > 0; i++) {
-      const char = cleaned[i];
-      if ((char === "'" || char === '"') && cleaned[i - 1] !== '\\') quote = quote === char ? '' : quote || char;
-      if (quote) continue;
-      if (char === '(') depth++;
-      if (char === ')') depth--;
-    }
-    ctes.push({ name, body: cleaned.slice(open + 1, i - 1).trim(), start: cursor });
-    cursor = i;
-    if (!cleaned.slice(cursor).match(/^\s*,/)) break;
-  }
-  return { ctes, finalSql: cleaned.slice(cursor).replace(/^\s*,/, '').trim() };
-}
-
-function maskSubqueries(sql: string, createId: () => string) {
-  const definitions: { id: string; label: string; sql: string; type: 'relation' | 'filter'; operator: string }[] = [];
-  const relation = /\b(from|(?:(left|right|full|inner|cross)\s+)?join|in|exists)\s*\(/gi;
-  let match: RegExpExecArray | null, cursor = 0, masked = '';
-  while ((match = relation.exec(sql))) {
-    const open = relation.lastIndex - 1;
-    let depth = 1, quote = '', index = open + 1;
-    for (; index < sql.length && depth > 0; index++) {
-      const char = sql[index];
-      if ((char === "'" || char === '"') && sql[index - 1] !== '\\') quote = quote === char ? '' : quote || char;
-      if (quote) continue;
-      if (char === '(') depth++;
-      if (char === ')') depth--;
-    }
-    const body = sql.slice(open + 1, index - 1).trim();
-    if (!/^\s*(select|with)\b/i.test(body)) continue;
-    const id = createId();
-    const operator = match[1].toLowerCase();
-    const type = /^(in|exists)$/.test(operator) ? 'filter' : 'relation';
-    const alias = sql.slice(index).match(/^\s+(?:as\s+)?([\w"`-]+)/i)?.[1];
-    const number = id.match(/(\d+)$/)?.[1] || String(definitions.length + 1);
-    definitions.push({ id, label: type === 'filter' ? `${operator.toUpperCase()} subquery ${number}` : alias ? `${cleanName(alias)} (subquery)` : `Subquery ${number}`, sql: body, type, operator });
-    masked += sql.slice(cursor, open) + id;
-    cursor = index;
-    relation.lastIndex = index;
-  }
-  return { masked: masked + sql.slice(cursor), definitions };
-}
-
-function referencedColumns(sql: string, ref: { name: string; alias?: string }, scopeRefs: { name: string }[]) {
-  const names = new Set<string>();
-  const targetName = ref.name.toLowerCase();
-  const branches = topLevelSetBranches(sql);
-
-  branches.forEach((branch) => {
-    const branchRefs = references(branch);
-    const matchingRefs = branchRefs.filter((branchRef) => branchRef.name.toLowerCase() === targetName);
-    if (!matchingRefs.length) return;
-    const selectList = topLevelSelectList(branch);
-    const fieldsBeforeBranch = names.size;
-    const aliases = new Set(matchingRefs.map((branchRef) => cleanName(branchRef.alias || branchRef.name.split('.').pop() || branchRef.name)));
-    aliases.add(cleanName(ref.alias || ref.name.split('.').pop() || ref.name));
-    aliases.forEach((alias) => {
-      const escaped = alias.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const qualified = new RegExp(`\\b${escaped}\\.([\\w"\`-]+|\\*)`, 'gi');
-      let match: RegExpExecArray | null;
-      while ((match = qualified.exec(selectList))) names.add(cleanName(match[1]));
-    });
-    if (/(?:^|,)\s*(?:distinct\s+)?\*(?=\s*(?:,|$))/i.test(selectList)) names.add('*');
-    if (branchRefs.length === 1 && names.size === fieldsBeforeBranch) unqualifiedProjectionColumns(selectList).forEach((name) => names.add(name));
-  });
-
-  if (!names.size && scopeRefs.length === 1) unqualifiedProjectionColumns(topLevelSelectList(sql)).forEach((name) => names.add(name));
-  return [...names].map((name) => ({ name, type: 'UNKNOWN', inferred: false }));
-}
-
-function joinColumns(condition?: string) {
-  if (!condition) return [];
-  const columns = new Set<string>();
-  const comparison = /([\w"`-]+\.[\w"`-]+)\s*(?:=|<=>|is\s+not\s+distinct\s+from)\s*([\w"`-]+\.[\w"`-]+)/gi;
-  let match: RegExpExecArray | null;
-  while ((match = comparison.exec(condition))) columns.add(`${match[1]} = ${match[2]}`);
-  return [...columns];
-}
-
-function joinColumnNames(condition?: string, alias?: string, excludeAlias = false) {
-  if (!condition) return [];
-  const columns = new Set<string>();
-  const aliases = new Set((alias || '').replace(/["`]/g, '').toLowerCase().split('.'));
-  const qualified = /([\w"`-]+)\.([\w"`-]+)/g;
-  let match: RegExpExecArray | null;
-  while ((match = qualified.exec(condition))) {
-    const matchesAlias = aliases.has(cleanName(match[1]).toLowerCase());
-    if ((!excludeAlias && matchesAlias) || (excludeAlias && !matchesAlias)) columns.add(cleanName(match[2]));
-  }
-  return [...columns];
-}
-
-function joinFieldLabels(condition?: string, alias?: string) {
-  if (!condition) return [];
-  const names = joinColumnNames(condition, alias);
-  const equalityFields = new Set<string>();
-  const aliases = new Set((alias || '').replace(/["`]/g, '').toLowerCase().split('.'));
-  const comparison = /([\w"`-]+)\.([\w"`-]+)\s*(?:=|<=>|is\s+not\s+distinct\s+from)\s*([\w"`-]+)\.([\w"`-]+)/gi;
-  let match: RegExpExecArray | null;
-  while ((match = comparison.exec(condition))) {
-    if (aliases.has(cleanName(match[1]).toLowerCase())) equalityFields.add(cleanName(match[2]).toLowerCase());
-    if (aliases.has(cleanName(match[3]).toLowerCase())) equalityFields.add(cleanName(match[4]).toLowerCase());
-  }
-  const isTimeWindow = /\bbetween\b|\binterval\b/i.test(condition);
-  return names.map((name) => equalityFields.has(name.toLowerCase()) ? `key ${name}` : `${isTimeWindow ? 'time' : 'range'} ${name}`);
-}
-
-function references(sql: string, subqueries = new Map<string, { label: string; sql: string }>()) {
-  const refs: { name: string; alias?: string; kind: NodeKind; join: JoinKind; condition?: string; joinColumns?: string[] }[] = [];
-  const dbt = new Map<string, { name: string; kind: NodeKind }>();
-  let normalized = sql.replace(/--.*$/gm, ' ').replace(/\/\*[\s\S]*?\*\//g, ' ');
-  normalized = normalized.replace(/\{\{\s*ref\s*\(\s*([^)]*?)\s*\)\s*\}\}/gi, (_, argumentsText: string) => {
-    const names = [...argumentsText.matchAll(/['"]([^'"]+)['"]/g)].map((match) => match[1]);
-    const name = names.at(-1);
-    if (!name) return 'dbt_unknown_ref';
-    const token = `dbt_ref_${dbt.size}`;
-    dbt.set(token, { name, kind: 'model' });
-    return token;
-  });
-  normalized = normalized.replace(/\{\{\s*source\s*\(\s*([^)]*?)\s*\)\s*\}\}/gi, (_, argumentsText: string) => {
-    const names = [...argumentsText.matchAll(/['"]([^'"]+)['"]/g)].map((match) => match[1]);
-    if (names.length < 2) return 'dbt_unknown_source';
-    const token = `dbt_source_${dbt.size}`;
-    dbt.set(token, { name: `${names[0]}.${names[1]}`, kind: 'source' });
-    return token;
-  });
-  const regex = /\b(from|(?:(?:left|right|full|inner|cross)(?:\s+(?:outer|semi|anti))?\s+)?join)\s+(@[^\s,;)]+|(?:`[^`]+`|"(?:[^"]|"")+"|[\w$-]+)(?:\.(?:`[^`]+`|"(?:[^"]|"")+"|[\w$-]+))*)(?:\s+(?:as\s+)?(?!(?:at|before|changes|for|tablesample|on|using|left|right|full|inner|outer|semi|anti|cross|join|where|group|order|having|qualify|window|limit|union)\b)([\w"`-]+))?/gi;
-  let match: RegExpExecArray | null;
-  while ((match = regex.exec(normalized))) {
-    const rawToken = match[2];
-    const raw = cleanName(rawToken);
-    if (/^(select|unnest|lateral|flatten|table|values|generator|generate_series|generate_array|sequence|range|explode|posexplode|inline|json_table|xmltable|openrowset|openquery|changetable|containstable|freetexttable|predict)$/i.test(raw)) continue;
-    // Skip function calls: identifier immediately followed by '(' is a TVF/function, not a table
-    if (normalized[match.index + match[0].length] === '(') continue;
-    const token = dbt.get(raw);
-    const isFileBackedSource = /^(?:delta|parquet|orc|avro|json|csv|text|binaryfile)\.`/i.test(rawToken);
-    const operator = match[1].toLowerCase();
-    const joinWord = operator.match(/\b(left|right|full|inner|cross)\b/)?.[1];
-    const join = operator === 'from' ? 'from' : ((joinWord || 'inner') as JoinKind);
-    const tail = normalized.slice(regex.lastIndex, regex.lastIndex + 1200);
-    const usingMatch = join === 'from' || join === 'cross' ? undefined : tail.match(/\busing\s*\(([^)]*)\)/i);
-    const condition = join === 'from' || join === 'cross' ? undefined : tail.match(/\bon\s+([\s\S]*?)(?=\b(?:natural\s+)?(?:left|right|full|inner|cross)?(?:\s+(?:outer|semi|anti))?\s*join\b|\bwhere\b|\bgroup\b|\border\b|\bhaving\b|\bqualify\b|\bwindow\b|\bunion\b|\blimit\b|;|$)/i)?.[1]?.trim() || (usingMatch ? `USING (${usingMatch[1].trim()})` : undefined);
-    const joinColumns = usingMatch?.[1].split(',').map(cleanName).filter(Boolean);
-    refs.push({ name: token?.name || raw, alias: match[3] ? cleanName(match[3]) : undefined, kind: token?.kind || (isFileBackedSource ? 'source' : subqueries.has(raw) ? 'subquery' : 'cte'), join, condition, joinColumns });
-  }
-  return refs;
-}
-
-function parseSql(sql: string): ParseResult {
-  if (!sql.trim()) return { nodes: [], edges: [], cteCount: 0, joinCount: 0, recursiveCount: 0 };
-  const { ctes, finalSql } = extractCtes(sql);
-  const cteNames = new Set(ctes.map((cte) => cte.name.toLowerCase()));
-  const rawEdges: Omit<FlowEdge, 'id'>[] = [];
-  const joinConditionsByTarget = new Map<string, { condition: string; joinColumns?: string[] }[]>();
-  const external = new Map<string, NodeKind>();
-  const externalFields = new Map<string, ColumnInfo[]>();
-  const aliasesByNode = new Map<string, Set<string>>();
-  const subqueries = new Map<string, { label: string; sql: string }>();
-  const recursiveCtes = new Set<string>();
-  let subquerySequence = 0;
-  const collect = (body: string, target: string) => {
-    const { masked, definitions } = maskSubqueries(body, () => `__subquery_${subquerySequence++}`);
-    definitions.forEach((definition) => {
-      subqueries.set(definition.id, { label: definition.label, sql: definition.sql });
-      if (definition.type === 'filter') rawEdges.push({ from: definition.id, to: target, kind: 'filter', condition: `${definition.operator.toUpperCase()} (subquery)` });
-      collect(definition.sql, definition.id);
-    });
-    const scopeRefs = references(masked, subqueries);
-    scopeRefs.forEach((ref) => {
-    if (ref.condition) {
-      const conditions = joinConditionsByTarget.get(target) || [];
-      conditions.push({ condition: ref.condition, joinColumns: ref.joinColumns?.length ? ref.joinColumns : joinColumns(ref.condition) });
-      joinConditionsByTarget.set(target, conditions);
-    }
-    if (ref.name.toLowerCase() === target.toLowerCase()) {
-      recursiveCtes.add(target.toLowerCase());
-      rawEdges.push({ from: ref.name, to: target, kind: 'recursive', condition: ref.condition, sourceAlias: ref.alias || ref.name.split('.').pop() });
-      return;
-    }
-    const aliases = aliasesByNode.get(ref.name) || new Set<string>();
-    aliases.add(cleanName(ref.alias || ref.name.split('.').pop() || ref.name).toLowerCase());
-    aliasesByNode.set(ref.name, aliases);
-    if (!cteNames.has(ref.name.toLowerCase()) && !subqueries.has(ref.name)) {
-      external.set(ref.name, ref.kind === 'cte' ? 'source' : ref.kind);
-      const fields = referencedColumns(masked, ref, scopeRefs);
-      externalFields.set(ref.name, [...new Map([...(externalFields.get(ref.name) || []), ...fields].map((field) => [field.name, field])).values()]);
-    }
-    rawEdges.push({ from: ref.name, to: target, kind: ref.join, condition: ref.condition, joinColumns: ref.joinColumns?.length ? ref.joinColumns : joinColumns(ref.condition), sourceAlias: ref.alias || ref.name.split('.').pop() });
-    });
+function nodeBounds(node: HTMLElement): GraphBounds {
+  return {
+    left: node.offsetLeft,
+    top: node.offsetTop,
+    right: node.offsetLeft + node.offsetWidth,
+    bottom: node.offsetTop + node.offsetHeight,
   };
-  ctes.forEach((cte) => collect(cte.body, cte.name)); collect(finalSql, 'FINAL OUTPUT');
-  const parentsByTarget = new Map<string, string[]>();
-  rawEdges.forEach((edge) => {
-    if (edge.from.toLowerCase() === edge.to.toLowerCase()) return;
-    const parents = parentsByTarget.get(edge.to);
-    if (parents) parents.push(edge.from);
-    else parentsByTarget.set(edge.to, [edge.from]);
-  });
-  const cache = new Map<string, number>();
-  const depthOf = (id: string, visiting = new Set<string>()): number => {
-    if (external.has(id)) return 0;
-    if (cache.has(id)) return cache.get(id)!;
-    if (visiting.has(id)) return 1;
-    visiting.add(id);
-    const parents = parentsByTarget.get(id) || [];
-    const depth = parents.length ? 1 + Math.max(...parents.map((parent) => depthOf(parent, new Set(visiting)))) : 1;
-    cache.set(id, depth); return depth;
-  };
-  const all = [
-    ...[...external].map(([id, kind]) => { const fields = externalFields.get(id) || []; return { id, label: id, kind, isRecursive: false, sql: '', columns: fields.length, fields, joinFields: [] as string[] }; }),
-    ...[...subqueries].map(([id, subquery]) => { const fields = selectFields(subquery.sql); return { id, label: subquery.label, kind: 'subquery' as NodeKind, isRecursive: false, sql: subquery.sql, columns: fields.length, fields, joinFields: [] as string[] }; }),
-    ...ctes.map((cte) => { const fields = selectFields(cte.body); return { id: cte.name, label: cte.name, kind: 'cte' as NodeKind, isRecursive: recursiveCtes.has(cte.name.toLowerCase()), sql: cte.body, columns: fields.length, fields, joinFields: [] as string[] }; }),
-    (() => { const fields = selectFields(finalSql); return { id: 'FINAL OUTPUT', label: 'FINAL OUTPUT', kind: 'output' as NodeKind, isRecursive: false, sql: finalSql, columns: fields.length, fields, joinFields: [] as string[] }; })(),
-  ];
-  const nonOutputNodes = all.filter((node) => node.id !== 'FINAL OUTPUT');
-  const maxPredecessorDepth = nonOutputNodes.reduce((max, node) => Math.max(max, node.kind === 'source' || node.kind === 'model' ? 0 : depthOf(node.id)), 0);
-  const finalOutputCalculated = depthOf('FINAL OUTPUT');
-  const finalOutputDepth = Math.max(finalOutputCalculated, maxPredecessorDepth ? maxPredecessorDepth + 1 : 1);
-
-  const layers = new Map<number, typeof all>();
-  all.forEach((node) => {
-    const depth = node.id === 'FINAL OUTPUT' ? finalOutputDepth : (node.kind === 'source' || node.kind === 'model' ? 0 : depthOf(node.id));
-    const layer = layers.get(depth);
-    if (layer) layer.push(node);
-    else layers.set(depth, [node]);
-  });
-  const uniqueEdges = new Map<string, Omit<FlowEdge, 'id'>>();
-  rawEdges.forEach((edge) => {
-    const key = `${edge.from}\u0000${edge.to}`;
-    const existing = uniqueEdges.get(key);
-    if (!existing) {
-      uniqueEdges.set(key, edge);
-      return;
-    }
-    const conditions = [...new Set([existing.condition, edge.condition].filter(Boolean))] as string[];
-    const mergedColumns = [...new Set([...(existing.joinColumns || []), ...(edge.joinColumns || [])])];
-    uniqueEdges.set(key, {
-      ...existing,
-      kind: existing.kind === 'from' && edge.kind !== 'from' ? edge.kind : existing.kind,
-      condition: conditions.length ? conditions.join(' AND ') : undefined,
-      joinColumns: mergedColumns.length ? mergedColumns : undefined,
-      sourceAlias: edge.condition ? edge.sourceAlias : existing.sourceAlias,
-    });
-  });
-  const edges: FlowEdge[] = [...uniqueEdges.values()].map((edge, index) => ({ ...edge, id: `edge-${index}` }));
-  const joinFieldsByNode = new Map<string, Set<string>>();
-  const joinDescriptors = [...joinConditionsByTarget].flatMap(([target, conditions]) => conditions.map((condition) => ({ target, ...condition })));
-  joinDescriptors.forEach((joinDescriptor) => {
-    edges.filter((candidate) => candidate.to === joinDescriptor.target).forEach((candidate) => {
-      const aliases = aliasesByNode.get(candidate.from) || new Set([candidate.sourceAlias?.toLowerCase() || candidate.from.toLowerCase()]);
-      const labels = /^using\s*\(/i.test(joinDescriptor.condition)
-        ? (joinDescriptor.joinColumns || []).map((column) => `key ${column}`)
-        : [...aliases].flatMap((alias) => joinFieldLabels(joinDescriptor.condition, alias));
-      if (!labels.length) return;
-      const fields = joinFieldsByNode.get(candidate.from) || new Set<string>();
-      labels.forEach((label) => fields.add(label));
-      joinFieldsByNode.set(candidate.from, fields);
-    });
-  });
-  const sortedLayers = [...layers.entries()].sort(([a], [b]) => a - b);
-  const maxNodesInCol = Math.max(...sortedLayers.map(([, layer]) => layer.length), 1);
-  const totalGraphHeight = (maxNodesInCol - 1) * 142;
-
-  const nodes: FlowNode[] = [];
-  sortedLayers.forEach(([, layer], colIndex) => {
-    const colHeight = (layer.length - 1) * 142;
-    const startY = 86 + (totalGraphHeight - colHeight) / 2;
-    layer.forEach((node, index) => {
-      nodes.push({
-        ...node,
-        joinFields: [...(joinFieldsByNode.get(node.id) || [])],
-        row: colIndex,
-        x: 80 + colIndex * 280,
-        y: Math.round(startY + index * 142 + (colIndex % 2) * 16),
-      });
-    });
-  });
-  return { nodes, edges, cteCount: ctes.length, joinCount: edges.filter((edge) => !['from', 'filter', 'recursive'].includes(edge.kind)).length, recursiveCount: recursiveCtes.size };
 }
+
+type ViewportRequest = { kind: 'fit' } | { kind: 'center'; nodeId: string };
+
+type CanvasProps = {
+  result: ParseResult;
+  selected: string;
+  onSelect: (id: string) => void;
+  onHighlightInSql: (node: FlowNode) => void;
+  multiSelected: Set<string>;
+  setMultiSelected: React.Dispatch<React.SetStateAction<Set<string>>>;
+  matchingIds: ReadonlySet<string> | null;
+  initialLayout: WorkspaceLayout | null;
+  viewportRequest: ViewportRequest | null;
+  onLayoutChange: (layout: WorkspaceLayout) => void;
+  onExportWorkspace: () => void;
+  hasDraft: boolean;
+  onTryExample?: () => void;
+  columnLineage: ColumnLineage | null;
+  onClearColumn: () => void;
+};
 
 function escapeXml(value: string) {
   return value.replace(/[&<>"']/g, (character) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;' })[character] || character);
@@ -622,9 +137,16 @@ async function exportLineage(nodes: FlowNode[], edges: FlowEdge[], width: number
   if (blob) downloadBlob(blob, format);
 }
 
-const Canvas = memo(function Canvas({ result, selected, onSelect, onHighlightInSql, multiSelected, setMultiSelected, query, initialLayout, onLayoutChange, onExportWorkspace }: { result: ParseResult; selected: string; onSelect: (id: string) => void; onHighlightInSql: (node: FlowNode) => void; multiSelected: Set<string>; setMultiSelected: React.Dispatch<React.SetStateAction<Set<string>>>; query: string; initialLayout: WorkspaceLayout | null; onLayoutChange: (layout: WorkspaceLayout) => void; onExportWorkspace: () => void }) {
-  const defaultZoom = 0.78;
-  const [viewport, setViewport] = useState(() => initialLayout?.viewport || { zoom: defaultZoom, offset: { x: 18, y: 6 } });
+const Canvas = memo(function Canvas({
+  result, selected, onSelect, onHighlightInSql, multiSelected, setMultiSelected, matchingIds,
+  initialLayout, viewportRequest, onLayoutChange, onExportWorkspace, hasDraft, onTryExample,
+  columnLineage, onClearColumn,
+}: CanvasProps) {
+  const [viewport, setViewport] = useState(() =>
+    initialLayout && initialLayout.viewport.zoom > 0 ? initialLayout.viewport : defaultViewport());
+  const minimumZoom = useRef(Math.min(normalMinZoom, viewport.zoom));
+  const canvasRef = useRef<HTMLDivElement>(null);
+  const activeFraming = useRef<ViewportRequest | null>(null);
   const [showLegend, setShowLegend] = useState(false);
   const [showExportMenu, setShowExportMenu] = useState(false);
   const [impactTrace, setImpactTrace] = useState(false);
@@ -635,13 +157,10 @@ const Canvas = memo(function Canvas({ result, selected, onSelect, onHighlightInS
     nodePositionsRef.current = nodePositions;
   }, [nodePositions]);
   useEffect(() => {
-    if (initialLayout) return;
-    const frame = window.requestAnimationFrame(() => {
-      const zoom = window.innerWidth <= 480 ? 0.55 : window.innerWidth <= 860 ? 0.65 : window.innerWidth <= 1024 ? 0.72 : defaultZoom;
-      setViewport((current) => ({ ...current, zoom }));
-    });
+    if (initialLayout || viewportRequest) return;
+    const frame = window.requestAnimationFrame(() => setViewport(defaultViewport(window.innerWidth)));
     return () => window.cancelAnimationFrame(frame);
-  }, [initialLayout]);
+  }, [initialLayout, viewportRequest]);
 
   const [undoStack, setUndoStack] = useState<Record<string, { x: number; y: number }>[]>([]);
   const [redoStack, setRedoStack] = useState<Record<string, { x: number; y: number }>[]>([]);
@@ -741,22 +260,93 @@ const Canvas = memo(function Canvas({ result, selected, onSelect, onHighlightInS
     });
     return incoming;
   }, [result.edges]);
-  const traceActive = impactTrace && Boolean(selected);
+  const traceActive = !columnLineage && impactTrace && Boolean(selected);
   const { upstreamTrace, downstreamTrace, tracedNodes } = useMemo(() => {
     if (!traceActive) return { upstreamTrace: new Set<string>(), downstreamTrace: new Set<string>(), tracedNodes: new Set<string>() };
     const upstreamTrace = traceDependencies(result.edges, selected, 'upstream');
     const downstreamTrace = traceDependencies(result.edges, selected, 'downstream');
     return { upstreamTrace, downstreamTrace, tracedNodes: new Set([...upstreamTrace, ...downstreamTrace]) };
   }, [result.edges, selected, traceActive]);
-  const normalizedQuery = query.trim().toLowerCase();
-  const matches = (id: string) => !normalizedQuery || id.toLowerCase().includes(normalizedQuery);
-  const scheduleViewport = (next: typeof viewport) => {
+  const matches = (id: string) => Boolean(columnLineage) || !matchingIds || matchingIds.has(id);
+  const scheduleViewport = useCallback((next: GraphViewport) => {
     viewportRef.current = next;
     if (viewportFrame.current !== null) return;
     viewportFrame.current = requestAnimationFrame(() => {
       viewportFrame.current = null;
       setViewport(viewportRef.current);
     });
+  }, []);
+  const fitToView = useCallback(() => {
+    const canvas = canvasRef.current;
+    if (!canvas?.clientWidth || !canvas.clientHeight) return;
+    const nodes = canvas.querySelectorAll<HTMLElement>('.flow-node');
+    if (!nodes.length) return;
+
+    const bounds = nodeBounds(nodes[0]);
+    nodes.forEach((element) => {
+      const node = nodeBounds(element);
+      bounds.left = Math.min(bounds.left, node.left);
+      bounds.top = Math.min(bounds.top, node.top);
+      bounds.right = Math.max(bounds.right, node.right);
+      bounds.bottom = Math.max(bounds.bottom, node.bottom);
+    });
+    const edges = canvas.querySelector<SVGGElement>('.graph-edge-paths');
+    if (edges?.childElementCount) {
+      const { x, y, width, height } = edges.getBBox();
+      bounds.left = Math.min(bounds.left, x);
+      bounds.top = Math.min(bounds.top, y);
+      bounds.right = Math.max(bounds.right, x + width);
+      bounds.bottom = Math.max(bounds.bottom, y + height);
+    }
+
+    const bottomInset = Math.min(48, canvas.clientHeight / 8);
+    const next = frameGraph(bounds, canvas.clientWidth, canvas.clientHeight, 1, bottomInset);
+    activeFraming.current = { kind: 'fit' };
+    minimumZoom.current = Math.min(normalMinZoom, next.zoom);
+    scheduleViewport(next);
+  }, [scheduleViewport]);
+  const centerNode = useCallback((nodeId: string) => {
+    const canvas = canvasRef.current;
+    if (!canvas?.clientWidth || !canvas.clientHeight) return;
+    const node = canvas.querySelector<HTMLElement>(`[data-node-id="${CSS.escape(nodeId)}"]`);
+    if (!node) return;
+
+    const zoom = Math.min(maxZoom, Math.max(defaultZoom, viewportRef.current.zoom));
+    activeFraming.current = { kind: 'center', nodeId };
+    scheduleViewport(frameGraph(nodeBounds(node), canvas.clientWidth, canvas.clientHeight, zoom));
+  }, [scheduleViewport]);
+  useEffect(() => {
+    if (viewportRequest?.kind === 'fit') fitToView();
+    if (viewportRequest?.kind === 'center') centerNode(viewportRequest.nodeId);
+  }, [viewportRequest, fitToView, centerNode]);
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+
+    // Side panel transitions also change the available canvas width.
+    const observer = new ResizeObserver(() => {
+      const request = activeFraming.current;
+      if (request?.kind === 'fit') fitToView();
+      if (request?.kind === 'center') centerNode(request.nodeId);
+    });
+    observer.observe(canvas);
+    return () => observer.disconnect();
+  }, [fitToView, centerNode]);
+
+  const zoomAround = (multiplier: number, x: number, y: number) => {
+    activeFraming.current = null;
+    const current = viewportRef.current;
+    const zoom = Math.max(minimumZoom.current, Math.min(maxZoom, current.zoom * multiplier));
+    const scale = zoom / current.zoom;
+    scheduleViewport({ zoom, offset: { x: x - (x - current.offset.x) * scale, y: y - (y - current.offset.y) * scale } });
+  };
+  const zoomAroundCenter = (multiplier: number) => {
+    const canvas = canvasRef.current;
+    if (canvas) zoomAround(multiplier, canvas.clientWidth / 2, canvas.clientHeight / 2);
+  };
+  const resetView = () => {
+    activeFraming.current = null;
+    scheduleViewport(defaultViewport(window.innerWidth));
   };
   useEffect(() => () => {
     if (viewportFrame.current !== null) cancelAnimationFrame(viewportFrame.current);
@@ -765,6 +355,7 @@ const Canvas = memo(function Canvas({ result, selected, onSelect, onHighlightInS
   const startDrag = (event: ReactMouseEvent<HTMLDivElement>) => {
     justDraggedNode.current = false;
     if ((event.target as HTMLElement).closest('.flow-node,button')) return;
+    activeFraming.current = null;
     if (event.metaKey || event.ctrlKey) {
       const rect = event.currentTarget.getBoundingClientRect();
       const gx = (event.clientX - rect.left - viewportRef.current.offset.x) / viewportRef.current.zoom;
@@ -781,6 +372,7 @@ const Canvas = memo(function Canvas({ result, selected, onSelect, onHighlightInS
   };
   const startNodeDrag = (event: ReactMouseEvent<HTMLButtonElement>, node: FlowNode) => {
     event.preventDefault(); event.stopPropagation();
+    activeFraming.current = null;
     nodeDrag.current = { id: node.id, x: node.x, y: node.y, pointerX: event.clientX, pointerY: event.clientY };
     justDraggedNode.current = false;
     dragStartPositions.current = { ...nodePositionsRef.current };
@@ -844,11 +436,7 @@ const Canvas = memo(function Canvas({ result, selected, onSelect, onHighlightInS
   const zoomWithWheel = (event: ReactWheelEvent<HTMLDivElement>) => {
     event.preventDefault();
     const rect = event.currentTarget.getBoundingClientRect();
-    const pointerX = event.clientX - rect.left, pointerY = event.clientY - rect.top;
-    const current = viewportRef.current;
-    const nextZoom = Math.max(.4, Math.min(1.6, current.zoom * Math.exp(-event.deltaY * .0015)));
-    const graphX = (pointerX - current.offset.x) / current.zoom, graphY = (pointerY - current.offset.y) / current.zoom;
-    scheduleViewport({ zoom: nextZoom, offset: { x: pointerX - graphX * nextZoom, y: pointerY - graphY * nextZoom } });
+    zoomAround(Math.exp(-event.deltaY * .0015), event.clientX - rect.left, event.clientY - rect.top);
   };
   const endDrag = () => {
     if (drag.current) {
@@ -896,13 +484,30 @@ const Canvas = memo(function Canvas({ result, selected, onSelect, onHighlightInS
       <div className="canvas-history-actions">
         <button className="history-button" onClick={handleUndo} disabled={undoStack.length === 0} title="Undo node move (Ctrl+Z / Cmd+Z)" aria-label="Undo node move"><span aria-hidden="true">↺</span> Undo</button>
         <button className="history-button" onClick={handleRedo} disabled={redoStack.length === 0} title="Redo node move (Ctrl+Y / Cmd+Shift+Z)" aria-label="Redo node move"><span aria-hidden="true">↻</span> Redo</button>
-        <button className={`history-button impact-button ${traceActive ? 'active' : ''}`} onClick={() => setImpactTrace((active) => !active)} disabled={!selected} title={selected ? 'Highlight every upstream and downstream dependency' : 'Select one node to trace its impact'} aria-pressed={traceActive}><span aria-hidden="true">◎</span> Trace</button>
+        <button className={`history-button impact-button ${traceActive ? 'active' : ''}`} onClick={() => { onClearColumn(); setImpactTrace(!traceActive); }} disabled={!selected} title={selected ? 'Highlight every upstream and downstream dependency' : 'Select one node to trace its impact'} aria-pressed={traceActive}><span aria-hidden="true">◎</span> Trace</button>
         <button className="history-button backup-button" onClick={onExportWorkspace} title="Download this workspace as a JSON backup"><span aria-hidden="true">↓</span> Backup</button>
       </div>
       <div className="export-actions"><button className="export-button" onClick={() => setShowExportMenu((open) => !open)} aria-expanded={showExportMenu}>Export <b aria-hidden="true">⌄</b></button>{showExportMenu && <div className="export-menu" role="menu"><button role="menuitem" onClick={() => { setShowExportMenu(false); void exportLineage(positionedNodes, result.edges, maxX, maxY, 'svg'); }}>SVG</button><button role="menuitem" onClick={() => { setShowExportMenu(false); void exportLineage(positionedNodes, result.edges, maxX, maxY, 'png'); }}>PNG</button><button role="menuitem" onClick={() => { setShowExportMenu(false); void exportLineage(positionedNodes, result.edges, maxX, maxY, 'jpg'); }}>JPG</button></div>}</div>
     </div>
-    <div className="canvas" onWheel={zoomWithWheel} onMouseDown={startDrag} onMouseMove={moveDrag} onMouseUp={endDrag} onMouseLeave={endDrag} onTouchStart={(event) => { const touch = event.touches[0]; if (touch && !(event.target as HTMLElement).closest('.flow-node,button')) { drag.current = { x: touch.clientX, y: touch.clientY, ox: viewportRef.current.offset.x, oy: viewportRef.current.offset.y, moved: false }; } }} onTouchMove={(event) => { const touch = event.touches[0]; if (touch && drag.current) { if (!drag.current.moved && Math.hypot(touch.clientX - drag.current.x, touch.clientY - drag.current.y) > 3) drag.current.moved = true; scheduleViewport({ ...viewportRef.current, offset: { x: drag.current.ox + touch.clientX - drag.current.x, y: drag.current.oy + touch.clientY - drag.current.y } }); } }} onTouchEnd={endDrag}>
-      <div className="canvas-grid" />
+    <div className="canvas" ref={canvasRef} onWheel={zoomWithWheel} onMouseDown={startDrag} onMouseMove={moveDrag} onMouseUp={endDrag} onMouseLeave={endDrag} onTouchStart={(event) => { const touch = event.touches[0]; if (touch && !(event.target as HTMLElement).closest('.flow-node,button')) { activeFraming.current = null; drag.current = { x: touch.clientX, y: touch.clientY, ox: viewportRef.current.offset.x, oy: viewportRef.current.offset.y, moved: false }; } }} onTouchMove={(event) => { const touch = event.touches[0]; if (touch && drag.current) { if (!drag.current.moved && Math.hypot(touch.clientX - drag.current.x, touch.clientY - drag.current.y) > 3) drag.current.moved = true; scheduleViewport({ ...viewportRef.current, offset: { x: drag.current.ox + touch.clientX - drag.current.x, y: drag.current.oy + touch.clientY - drag.current.y } }); } }} onTouchEnd={endDrag}>
+      <div className="canvas-grid" aria-hidden="true" />
+      {columnLineage && (
+        <div className="column-trace-control">
+          <span>Tracing <code title={columnLineage.name}>{columnLineage.name}</code></span>
+          <button type="button" onClick={onClearColumn}>Clear</button>
+        </div>
+      )}
+      {!positionedNodes.length && (
+        <div className="canvas-empty">
+          <div>
+            <h2>{hasDraft ? 'SQL ready to visualize' : 'Explore SQL lineage'}</h2>
+            <p>{hasDraft
+              ? 'Choose Visualize in the SQL editor to build the graph.'
+              : 'Paste SQL in the editor, or try an example with CTEs and a join.'}</p>
+            {onTryExample && <button className="run-button" onClick={onTryExample}>Try an example</button>}
+          </div>
+        </div>
+      )}
       {showLegend && <aside className="legend-popover">
         <div className="legend-popover-head"><strong>Graph legend</strong><button onClick={() => setShowLegend(false)} aria-label="Close legend">×</button></div>
          <div className="legend-section"><span className="legend-label">NODES</span><div><span><i className="dot source" />Source</span><span><i className="dot model" />dbt model</span><span><i className="dot cte" />CTE</span><span><i className="dot recursive" />Recursive CTE</span><span><i className="dot subquery" />Subquery</span></div></div>
@@ -910,12 +515,97 @@ const Canvas = memo(function Canvas({ result, selected, onSelect, onHighlightInS
        </aside>}
        <div className="graph" style={{ width: maxX, height: maxY, transform: `translate(${viewport.offset.x}px, ${viewport.offset.y}px) scale(${viewport.zoom})` }}>
          <svg className="edges" width={maxX} height={maxY} aria-hidden="true"><defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" /></marker><marker id="arrow-recursive" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#cf7b3a" /></marker></defs>
-           {result.edges.map((edge) => { const from = map.get(edge.from), to = map.get(edge.to); if (!from || !to) return null; const isActive = selected === edge.from || selected === edge.to || hoveredEdge === edge.id || multiSelected.has(edge.from) || multiSelected.has(edge.to); const isTraced = traceActive && tracedNodes.has(edge.from) && tracedNodes.has(edge.to); if (edge.kind === 'recursive') { const cy = from.y; return <path key={edge.id} onMouseEnter={() => setHoveredEdge(edge.id)} onMouseLeave={() => setHoveredEdge((current) => current === edge.id ? null : current)} className={`edge edge-recursive ${isActive ? 'is-active' : ''} ${isTraced ? 'is-traced' : ''} ${matches(edge.from) ? '' : 'edge-muted'} ${traceActive && !isTraced ? 'trace-muted' : ''}`} d={`M ${from.x + 180} ${cy} C ${from.x + 200} ${cy - 52}, ${from.x + 26} ${cy - 52}, ${from.x + 46} ${cy}`} markerEnd="url(#arrow-recursive)" />; } const x1 = from.x + 226, y1 = from.y + 54, x2 = to.x, y2 = to.y + 54, bend = Math.max(60, (x2 - x1) * .5); return <path key={edge.id} onMouseEnter={() => setHoveredEdge(edge.id)} onMouseLeave={() => setHoveredEdge((current) => current === edge.id ? null : current)} className={`edge edge-${edge.kind} ${isActive ? 'is-active' : ''} ${isTraced ? 'is-traced' : ''} ${matches(edge.from) && matches(edge.to) ? '' : 'edge-muted'} ${traceActive && !isTraced ? 'trace-muted' : ''}`} d={`M ${x1} ${y1} C ${x1 + bend} ${y1}, ${x2 - bend} ${y2}, ${x2} ${y2}`} markerEnd="url(#arrow)" />; })}
+           <g className="graph-edge-paths">
+             {result.edges.map((edge) => {
+               const from = map.get(edge.from);
+               const to = map.get(edge.to);
+               if (!from || !to) return null;
+
+               const isActive = selected === edge.from || selected === edge.to || hoveredEdge === edge.id
+                 || multiSelected.has(edge.from) || multiSelected.has(edge.to);
+               const columnPath = columnLineage?.edgeIds.has(edge.id);
+               const relationPath = traceActive && tracedNodes.has(edge.from) && tracedNodes.has(edge.to);
+               const muted = (columnLineage && !columnPath) || (traceActive && !relationPath);
+               const recursive = edge.kind === 'recursive';
+               const x1 = from.x + 226, y1 = from.y + 54, x2 = to.x, y2 = to.y + 54;
+               const bend = Math.max(60, (x2 - x1) * .5);
+               const path = recursive
+                 ? `M ${from.x + 180} ${from.y} C ${from.x + 200} ${from.y - 52}, ${from.x + 26} ${from.y - 52}, ${from.x + 46} ${from.y}`
+                 : `M ${x1} ${y1} C ${x1 + bend} ${y1}, ${x2 - bend} ${y2}, ${x2} ${y2}`;
+               return (
+                 <path
+                   key={edge.id}
+                   onMouseEnter={() => setHoveredEdge(edge.id)}
+                   onMouseLeave={() => setHoveredEdge((current) => current === edge.id ? null : current)}
+                   className={`edge edge-${edge.kind} ${isActive ? 'is-active' : ''} ${columnPath || relationPath ? 'is-traced' : ''} ${matches(edge.from) && (recursive || matches(edge.to)) ? '' : 'edge-muted'} ${muted ? 'trace-muted' : ''}`}
+                   d={path}
+                   markerEnd={recursive ? 'url(#arrow-recursive)' : 'url(#arrow)'}
+                 />
+               );
+             })}
+           </g>
          </svg>
         {marquee && <div className="marquee-selection" style={{ left: Math.min(marquee.x1, marquee.x2), top: Math.min(marquee.y1, marquee.y2), width: Math.abs(marquee.x2 - marquee.x1), height: Math.abs(marquee.y2 - marquee.y1) }} />}
-        {positionedNodes.map((node) => { const incoming = incomingByNode.get(node.id) || [], joinCount = incoming.reduce((count, edge) => count + Number(!['from', 'filter', 'recursive'].includes(edge.kind)), 0), columnHint = node.columns ? `${node.columns} columns` : node.kind === 'source' ? 'Source relation' : node.kind === 'subquery' ? 'Nested SELECT' : 'Referenced model'; const traceDirection = node.id === selected ? 'is-impact-focus' : upstreamTrace.has(node.id) && downstreamTrace.has(node.id) ? 'is-impact-both' : upstreamTrace.has(node.id) ? 'is-impact-upstream' : downstreamTrace.has(node.id) ? 'is-impact-downstream' : ''; return <button key={node.id} className={`flow-node kind-${node.kind} ${node.isRecursive ? 'is-recursive' : ''} ${selected === node.id ? 'is-selected' : ''} ${multiSelected.has(node.id) ? 'is-multi-selected' : ''} ${matches(node.id) ? '' : 'is-muted'} ${traceDirection} ${traceActive && !tracedNodes.has(node.id) ? 'trace-muted' : ''}`} style={{ left: node.x, top: node.y }} onMouseDown={(event) => startNodeDrag(event, node)} onClick={(event) => { if (justDraggedNode.current) { justDraggedNode.current = false; return; } if (event.metaKey || event.ctrlKey) { if (selected) onSelect(''); setMultiSelected((prev) => { const next = new Set(prev); if (next.has(node.id)) next.delete(node.id); else next.add(node.id); return next; }); } else { setMultiSelected(new Set([node.id])); onSelect(node.id); onHighlightInSql(node); } }}><span className="node-top"><i className={`node-icon ${node.isRecursive ? 'recursive' : node.kind}`}>{node.isRecursive ? '↻' : node.kind === 'output' ? '✓' : node.kind === 'cte' ? 'C' : node.kind === 'subquery' ? 'S' : '▦'}</i><span>{kindLabel[node.kind]}</span></span><strong title={node.label}>{node.label}</strong><span className="node-meta">{columnHint}{joinCount > 0 && <em>{joinCount} joins</em>}</span>{node.joinFields.length > 0 && <span className="node-join-fields" title={node.joinFields.join(' · ')}>⋈ {node.joinFields.slice(0, 2).join(' · ')}{node.joinFields.length > 2 ? ` +${node.joinFields.length - 2}` : ''}</span>}<i className="port port-in" /><i className="port port-out" /></button>; })}
+        {positionedNodes.map((node) => {
+          const incoming = incomingByNode.get(node.id) ?? [];
+          const joinCount = incoming.filter((edge) => !['from', 'filter', 'recursive'].includes(edge.kind)).length;
+          const columnHint = node.columns ? `${node.columns} columns` : node.kind === 'source'
+            ? 'Source relation' : node.kind === 'subquery' ? 'Nested SELECT' : 'Referenced model';
+          const tracedColumns = [...(columnLineage?.columnsByNode.get(node.id) ?? [])].join(' · ');
+          const muted = (columnLineage && !tracedColumns) || (traceActive && !tracedNodes.has(node.id));
+          let traceDirection = '';
+          if (node.id === selected) traceDirection = 'is-impact-focus';
+          else if (upstreamTrace.has(node.id) && downstreamTrace.has(node.id)) traceDirection = 'is-impact-both';
+          else if (tracedColumns || upstreamTrace.has(node.id)) traceDirection = 'is-impact-upstream';
+          else if (downstreamTrace.has(node.id)) traceDirection = 'is-impact-downstream';
+
+          return (
+            <button
+              key={node.id}
+              data-node-id={node.id}
+              className={`flow-node kind-${node.kind} ${node.isRecursive ? 'is-recursive' : ''} ${selected === node.id ? 'is-selected' : ''} ${multiSelected.has(node.id) ? 'is-multi-selected' : ''} ${matches(node.id) ? '' : 'is-muted'} ${traceDirection} ${muted ? 'trace-muted' : ''}`}
+              style={{ left: node.x, top: node.y }}
+              onMouseDown={(event) => startNodeDrag(event, node)}
+              onClick={(event) => {
+                if (justDraggedNode.current) {
+                  justDraggedNode.current = false;
+                  return;
+                }
+                if (event.metaKey || event.ctrlKey) {
+                  if (selected) onSelect('');
+                  setMultiSelected((previous) => {
+                    const next = new Set(previous);
+                    if (next.has(node.id)) next.delete(node.id);
+                    else next.add(node.id);
+                    return next;
+                  });
+                } else {
+                  setMultiSelected(new Set([node.id]));
+                  onSelect(node.id);
+                  onHighlightInSql(node);
+                }
+              }}
+            >
+              <span className="node-top"><i className={`node-icon ${node.isRecursive ? 'recursive' : node.kind}`}>{node.isRecursive ? '↻' : node.kind === 'output' ? '✓' : node.kind === 'cte' ? 'C' : node.kind === 'subquery' ? 'S' : '▦'}</i><span>{kindLabel[node.kind]}</span></span>
+              <strong title={node.label}>{node.label}</strong>
+              <span className="node-meta">{columnHint}{joinCount > 0 && <em>{joinCount} joins</em>}</span>
+              {tracedColumns ? (
+                <span className="node-join-fields node-traced-columns" title={tracedColumns}>{tracedColumns}</span>
+              ) : (
+                node.joinFields.length > 0 && <span className="node-join-fields" title={node.joinFields.join(' · ')}>⋈ {node.joinFields.slice(0, 2).join(' · ')}{node.joinFields.length > 2 ? ` +${node.joinFields.length - 2}` : ''}</span>
+              )}
+              <i className="port port-in" /><i className="port port-out" />
+            </button>
+          );
+        })}
       </div>
-      <div className="zoom-controls"><button onClick={() => scheduleViewport({ ...viewportRef.current, zoom: Math.min(1.3, viewportRef.current.zoom + .1) })} aria-label="Zoom in">+</button><span>{Math.round(viewport.zoom * 100)}%</span><button onClick={() => scheduleViewport({ ...viewportRef.current, zoom: Math.max(.45, viewportRef.current.zoom - .1) })} aria-label="Zoom out">−</button><button onClick={() => { if (Object.keys(nodePositionsRef.current).length > 0) { setUndoStack((prev) => [...prev.slice(-30), { ...nodePositionsRef.current }]); setRedoStack([]); } const zoom = window.innerWidth <= 480 ? 0.55 : window.innerWidth <= 860 ? 0.65 : window.innerWidth <= 1024 ? 0.72 : defaultZoom; setNodePositions({}); scheduleViewport({ zoom, offset: { x: 18, y: 6 } }); }} aria-label="Reset view">⌖</button></div>
+      <div className="zoom-controls">
+        <button onClick={() => zoomAroundCenter(1.15)} aria-label="Zoom in" disabled={!positionedNodes.length}>+</button>
+        <span>{viewport.zoom < .01 ? '<1%' : Math.round(viewport.zoom * 100) + '%'}</span>
+        <button onClick={() => zoomAroundCenter(1 / 1.15)} aria-label="Zoom out" disabled={!positionedNodes.length}>−</button>
+        <button className="fit-button" onClick={fitToView} aria-label="Fit to view" title="Fit to view" disabled={!positionedNodes.length}>Fit</button>
+        <button onClick={resetView} aria-label="Reset view" title="Reset view" disabled={!positionedNodes.length}>⌖</button>
+      </div>
       <button className={`legend-corner-button ${showLegend ? 'active' : ''}`} onClick={() => setShowLegend((open) => !open)} aria-expanded={showLegend} aria-label="Toggle graph legend">Legend <span>{showLegend ? '×' : '?'}</span></button>
     </div>
   </section>;
@@ -937,17 +627,6 @@ const UpstreamDependencies = memo(function UpstreamDependencies({ edges, nodes, 
       }) : <p className="empty-state">This is an origin node.</p>}
     </div>
     <p className="type-note">Types are inferred from SQL expressions; <b>UNKNOWN</b> requires a schema or dbt manifest.</p>
-  </section>;
-});
-
-const SelectedOutputColumns = memo(function SelectedOutputColumns({ node }: { node: FlowNode }) {
-  if (!node.fields.length) return null;
-  const isRoot = node.kind === 'source' || node.kind === 'model';
-  const isOutput = node.kind === 'output';
-  return <section className="inspect-section selected-fields-section">
-    <div className="section-title"><h3>{isRoot ? 'REFERENCED COLUMNS' : isOutput ? 'FINAL OUTPUT COLUMNS' : `${node.kind === 'cte' ? 'CTE' : 'SUBQUERY'} OUTPUT COLUMNS`}</h3><span>{node.fields.length}</span></div>
-    <div className="field-list selected-field-list">{node.fields.map((field) => <div key={field.name}><code>{field.name}</code><span className={field.inferred ? '' : 'unknown'}>{field.type}</span></div>)}</div>
-    <p className="type-note">{isRoot ? 'Columns referenced from this relation in the SQL.' : isOutput ? 'Columns returned by the final SELECT statement.' : `Columns produced by this ${node.kind === 'cte' ? 'CTE' : 'subquery'} SELECT statement.`}</p>
   </section>;
 });
 
@@ -1109,6 +788,8 @@ export default function Home() {
   const [visualizeCount, setVisualizeCount] = useState(0);
   const [multiSelected, setMultiSelected] = useState<Set<string>>(new Set());
   const [query, setQuery] = useState('');
+  const [selectedColumn, setSelectedColumn] = useState<number | null>(null);
+  const [viewportRequest, setViewportRequest] = useState<ViewportRequest | null>(null);
   const [notice, setNotice] = useState('');
   const [validationErrors, setValidationErrors] = useState<string[]>([]);
   const [sqlWarnings, setSqlWarnings] = useState<string[]>([]);
@@ -1124,19 +805,44 @@ export default function Home() {
   const [workspaceLayout, setWorkspaceLayout] = useState<WorkspaceLayout | null>(null);
   const [workspaceLoaded, setWorkspaceLoaded] = useState(false);
   const result = useMemo(() => parseSql(parsedSql), [parsedSql]);
+  const normalizedQuery = query.trim().toLowerCase();
+  const searchResults = useMemo(() => normalizedQuery
+    ? result.nodes.filter((node) =>
+      node.label.toLowerCase().includes(normalizedQuery) || node.id.toLowerCase().includes(normalizedQuery))
+    : [], [normalizedQuery, result.nodes]);
+  const matchingIds = useMemo(() => normalizedQuery ? new Set(searchResults.map(({ id }) => id)) : null,
+    [normalizedQuery, searchResults]);
   const selectedNode = useMemo(() => result.nodes.find((node) => node.id === selected), [result.nodes, selected]);
+  const columnLineage = useMemo(() => selectedColumn === null ? null : traceColumn(result, selected, selectedColumn),
+    [result, selected, selectedColumn]);
+  const clearColumn = useCallback(() => setSelectedColumn(null), []);
+  const selectColumn = (index: number) => setSelectedColumn((current) => current === index ? null : index);
   const groupNodes = useMemo(() => Array.from(multiSelected).map(id => result.nodes.find(n => n.id === id)).filter(Boolean) as FlowNode[], [multiSelected, result.nodes]);
   const { incoming, outgoing } = useMemo(() => ({ incoming: result.edges.filter((edge) => edge.to === selectedNode?.id), outgoing: result.edges.filter((edge) => edge.from === selectedNode?.id) }), [result.edges, selectedNode?.id]);
   const handleSelectNode = useCallback((id: string) => {
+    setViewportRequest(null);
+    setSelectedColumn(null);
     setSelected(id);
   }, []);
+  const selectSearchResult = (node: FlowNode) => {
+    if (window.matchMedia('(max-width: 860px)').matches) {
+      setShowEditor(false);
+      setShowInspector(false);
+    }
+    setSelected(node.id);
+    setSelectedColumn(null);
+    setMultiSelected(new Set([node.id]));
+    setQuery('');
+    setViewportRequest({ kind: 'center', nodeId: node.id });
+  };
   const updateWorkspaceLayout = useCallback((layout: WorkspaceLayout) => {
     setWorkspaceLayout(layout);
   }, []);
   useEffect(() => {
+    if (viewportRequest) return;
     const frame = window.requestAnimationFrame(() => setShowInspector(Boolean(selected || multiSelected.size)));
     return () => window.cancelAnimationFrame(frame);
-  }, [selected, multiSelected.size]);
+  }, [selected, multiSelected.size, viewportRequest]);
   useEffect(() => {
     const frame = window.requestAnimationFrame(() => {
       const savedTheme = window.localStorage.getItem('qlineage-theme');
@@ -1221,18 +927,43 @@ export default function Home() {
       setTimeout(() => setNotice(''), 2400);
     }
   };
-  const visualize = useCallback(() => { const errors = validateSql(sql); setValidationErrors(errors); setSqlWarnings(findSelectStarWarnings(sql)); if (errors.length) { setNotice('Fix the SQL errors before visualizing'); return; } setWorkspaceLayout(null); setParsedSql(sql); setVisualizeCount((c) => c + 1); setSelected('FINAL OUTPUT'); if (window.matchMedia('(max-width: 860px)').matches) setShowEditor(false); setShowInspector(true); setNotice('Lineage rebuilt'); }, [sql]);
+  const visualizeSql = useCallback((value: string, isExample = false) => {
+    const errors = validateSql(value);
+    setValidationErrors(errors);
+    setSqlWarnings(findSelectStarWarnings(value));
+    if (errors.length) {
+      setNotice('Fix the SQL errors before visualizing');
+      return;
+    }
+
+    setWorkspaceLayout(null);
+    setParsedSql(value);
+    setSelectedColumn(null);
+    setVisualizeCount((count) => count + 1);
+    setSelected('FINAL OUTPUT');
+    setMultiSelected(new Set());
+    setQuery('');
+    setViewportRequest(isExample ? { kind: 'fit' } : null);
+    if (window.matchMedia('(max-width: 860px)').matches) setShowEditor(false);
+    setShowInspector(!isExample);
+    if (isExample) setSql(value);
+    setNotice(isExample ? '' : 'Lineage rebuilt');
+  }, []);
+  const visualize = useCallback(() => visualizeSql(sql), [sql, visualizeSql]);
+  const tryExample = workspaceLoaded && !sql.trim() && !result.nodes.length
+    ? () => visualizeSql(exampleSql, true)
+    : undefined;
   useEffect(() => {
   const handleShortcut = (event: KeyboardEvent) => {
-    if (event.isComposing || (!event.metaKey && !event.ctrlKey) || event.key !== 'Enter') return;
+    if (showComparison || event.isComposing || (!event.metaKey && !event.ctrlKey) || event.key !== 'Enter') return;
     event.preventDefault();
     event.stopPropagation();
     visualize();
   };
     window.addEventListener('keydown', handleShortcut, true);
     return () => window.removeEventListener('keydown', handleShortcut, true);
-  }, [visualize]);
-  const upload = async (event: ChangeEvent<HTMLInputElement>) => { const file = event.target.files?.[0]; if (!file) return; const text = await file.text(); if (file.name.toLowerCase().endsWith('.json')) { const snapshot = parseWorkspaceSnapshot(text); if (!snapshot) { setNotice(`${file.name}: invalid workspace backup`); setTimeout(() => setNotice(''), 2400); return; } setSql(snapshot.sql); setSqlWarnings(findSelectStarWarnings(snapshot.sql)); setParsedSql(snapshot.parsedSql); setWorkspaceLayout(snapshot.layout); setVisualizeCount((count) => count + 1); setSelected(snapshot.parsedSql ? 'FINAL OUTPUT' : ''); setShowInspector(Boolean(snapshot.parsedSql)); setNotice(`${file.name} restored`); setTimeout(() => setNotice(''), 2400); event.target.value = ''; return; } setSql(text); setSqlWarnings(findSelectStarWarnings(text)); const errors = validateSql(text); setValidationErrors(errors); if (!errors.length) { setWorkspaceLayout(null); setParsedSql(text); setVisualizeCount((c) => c + 1); setSelected('FINAL OUTPUT'); setShowInspector(true); } setNotice(errors.length ? `${file.name}: SQL needs attention` : `${file.name} loaded`); setTimeout(() => setNotice(''), 2400); event.target.value = ''; };
+  }, [showComparison, visualize]);
+  const upload = async (event: ChangeEvent<HTMLInputElement>) => { const file = event.target.files?.[0]; if (!file) return; const text = await file.text(); if (file.name.toLowerCase().endsWith('.json')) { const snapshot = parseWorkspaceSnapshot(text); if (!snapshot) { setNotice(`${file.name}: invalid workspace backup`); setTimeout(() => setNotice(''), 2400); return; } setSql(snapshot.sql); setSqlWarnings(findSelectStarWarnings(snapshot.sql)); setParsedSql(snapshot.parsedSql); setViewportRequest(null); setSelectedColumn(null); setQuery(''); setMultiSelected(new Set()); setWorkspaceLayout(snapshot.layout); setVisualizeCount((count) => count + 1); setSelected(snapshot.parsedSql ? 'FINAL OUTPUT' : ''); setShowInspector(Boolean(snapshot.parsedSql)); setNotice(`${file.name} restored`); setTimeout(() => setNotice(''), 2400); event.target.value = ''; return; } setSql(text); setSqlWarnings(findSelectStarWarnings(text)); const errors = validateSql(text); setValidationErrors(errors); if (!errors.length) { setViewportRequest(null); setSelectedColumn(null); setQuery(''); setMultiSelected(new Set()); setWorkspaceLayout(null); setParsedSql(text); setVisualizeCount((c) => c + 1); setSelected('FINAL OUTPUT'); setShowInspector(true); } setNotice(errors.length ? `${file.name}: SQL needs attention` : `${file.name} loaded`); setTimeout(() => setNotice(''), 2400); event.target.value = ''; };
   const resizeSidebar = (event: ReactMouseEvent<HTMLDivElement>) => { if (!resizing) return; if (resizing === 'left') setLeftWidth(Math.max(260, Math.min(620, event.clientX))); else setRightWidth(Math.max(260, Math.min(520, window.innerWidth - event.clientX))); };
   const jumpToSql = (node: FlowNode) => {
     setJumpRequest((request) => ({ node, requestId: (request?.requestId || 0) + 1 }));
@@ -1240,19 +971,19 @@ export default function Home() {
     if (window.matchMedia('(max-width: 860px)').matches) setShowInspector(false);
   };
   return <main id="workspace" className={`app-shell ${darkMode ? 'theme-dark' : ''}`}>
-    <header className="topbar"><a className="brand" href="#workspace" aria-label="Return to the QLineage workspace"><span className="brand-mark"><i /><i /><i /></span><strong>QLineage</strong></a><nav className="main-nav" aria-label="Product information"><a href="#overview" onClick={openGuide('overview')}>Overview</a><a href="#features" onClick={openGuide('features')}>Features</a><a href="#workflow" onClick={openGuide('workflow')}>How it works</a><a href="#contact" onClick={openGuide('contact')}>Contact</a></nav><div className="header-actions"><label className="search"><span>⌕</span><input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Find a node…" aria-label="Find a lineage node" /></label><button className="theme-toggle" onClick={shareWorkspace} aria-label="Share QLineage" title="Share QLineage"><span aria-hidden="true">↗</span></button><button className="theme-toggle" onClick={toggleDarkMode} aria-label={darkMode ? 'Use light mode' : 'Use dark mode'} title={darkMode ? 'Light mode' : 'Dark mode'} aria-pressed={darkMode}><span aria-hidden="true">{darkMode ? '☀' : '☾'}</span></button></div></header>
+    <header className="topbar"><a className="brand" href="#workspace" aria-label="Return to the QLineage workspace"><span className="brand-mark"><i /><i /><i /></span><strong>QLineage</strong></a><nav className="main-nav" aria-label="Product information"><a href="#overview" onClick={openGuide('overview')}>Overview</a><a href="#features" onClick={openGuide('features')}>Features</a><a href="#workflow" onClick={openGuide('workflow')}>How it works</a><a href="#contact" onClick={openGuide('contact')}>Contact</a></nav><div className="header-actions"><NodeSearch query={query} results={searchResults} disabled={!result.nodes.length} onChange={setQuery} onSelect={selectSearchResult} /><button className="theme-toggle" onClick={shareWorkspace} aria-label="Share QLineage" title="Share QLineage"><span aria-hidden="true">↗</span></button><button className="theme-toggle" onClick={toggleDarkMode} aria-label={darkMode ? 'Use light mode' : 'Use dark mode'} title={darkMode ? 'Light mode' : 'Dark mode'} aria-pressed={darkMode}><span aria-hidden="true">{darkMode ? '☀' : '☾'}</span></button></div></header>
     <div className={`workspace ${showEditor ? '' : 'editor-hidden'} ${showInspector ? '' : 'inspector-hidden'} ${resizing ? 'is-resizing' : ''}`} style={{ gridTemplateColumns: `${showEditor ? leftWidth : 0}px minmax(0, 1fr) ${showInspector ? rightWidth : 0}px` }} onMouseMove={resizeSidebar} onMouseUp={() => setResizing(null)} onMouseLeave={() => setResizing(null)}>
       <SqlEditor value={sql} darkMode={darkMode} validationErrors={validationErrors} sqlWarnings={sqlWarnings} onChange={(value) => { setSql(value); setSqlWarnings(findSelectStarWarnings(value)); if (validationErrors.length) setValidationErrors([]); }} onUpload={upload} onVisualize={visualize} onCompare={() => setShowComparison(true)} onHide={() => setShowEditor(false)} jumpTo={jumpRequest} />
       {showEditor && <div className="sidebar-resizer left" style={{ left: leftWidth - 3 }} onMouseDown={() => setResizing('left')} role="separator" aria-label="Resize SQL editor" />}
       {!showEditor && <button className="open-editor sidebar-edge-icon" onClick={() => { setShowEditor(true); if (window.matchMedia('(max-width: 860px)').matches) setShowInspector(false); }} aria-label="Show SQL editor" title="Show SQL editor"><span aria-hidden="true">⇥</span></button>}
-      <Canvas key={visualizeCount} result={result} selected={selectedNode?.id || ''} onSelect={handleSelectNode} onHighlightInSql={jumpToSql} multiSelected={multiSelected} setMultiSelected={setMultiSelected} query={query} initialLayout={workspaceLayout} onLayoutChange={updateWorkspaceLayout} onExportWorkspace={() => { downloadWorkspaceBackup({ version: 1, sql, parsedSql, layout: workspaceLayout, savedAt: Date.now() }); setNotice('Workspace backup downloaded'); setTimeout(() => setNotice(''), 2400); }} />
+      <Canvas key={visualizeCount} result={result} selected={selectedNode?.id || ''} onSelect={handleSelectNode} onHighlightInSql={jumpToSql} multiSelected={multiSelected} setMultiSelected={setMultiSelected} matchingIds={matchingIds} initialLayout={workspaceLayout} viewportRequest={viewportRequest} hasDraft={Boolean(sql.trim())} onTryExample={tryExample} columnLineage={columnLineage} onClearColumn={clearColumn} onLayoutChange={updateWorkspaceLayout} onExportWorkspace={() => { downloadWorkspaceBackup({ version: 1, sql, parsedSql, layout: workspaceLayout, savedAt: Date.now() }); setNotice('Workspace backup downloaded'); setTimeout(() => setNotice(''), 2400); }} />
       {showInspector && <div className="sidebar-resizer right" style={{ right: rightWidth - 3 }} onMouseDown={() => setResizing('right')} role="separator" aria-label="Resize inspector" />}
       {!showInspector && <button className="open-inspector sidebar-edge-icon" onClick={() => { setShowInspector(true); if (window.matchMedia('(max-width: 860px)').matches) setShowEditor(false); }} aria-label="Show inspector" title="Show inspector"><span aria-hidden="true">⇤</span></button>}
       {showInspector && <aside className="inspector-panel">
         {selectedNode ? (
           <>
             <div className="inspector-head"><div><span className={`type-chip ${selectedNode.isRecursive ? 'recursive' : selectedNode.kind}`}>{selectedNode.isRecursive ? '↻ RECURSIVE CTE' : kindLabel[selectedNode.kind]}</span><h2>{breakableIdentifier(selectedNode.label)}</h2></div><div className="inspector-actions"><button className="inspector-jump-button" onClick={() => jumpToSql(selectedNode)} title="Jump to this node in the SQL editor">SQL</button><button className="sidebar-icon-button" onClick={() => { handleSelectNode(''); setMultiSelected(new Set()); }} aria-label="Hide inspector" title="Hide inspector"><span aria-hidden="true">⇥</span></button></div></div>
-            <div className={`health-card ${selectedNode.isRecursive ? 'health-recursive' : ''}`}><span className="health-icon">{selectedNode.isRecursive ? '↻' : '✓'}</span><div><strong>{selectedNode.isRecursive ? 'Recursive CTE detected' : 'Parsed successfully'}</strong><small>{selectedNode.isRecursive ? 'This CTE references itself via UNION ALL' : 'No circular dependencies found'}</small></div></div><SelectedOutputColumns node={selectedNode} />
+            <div className={`health-card ${selectedNode.isRecursive ? 'health-recursive' : ''}`}><span className="health-icon">{selectedNode.isRecursive ? '↻' : '✓'}</span><div><strong>{selectedNode.isRecursive ? 'Recursive CTE detected' : 'Parsed successfully'}</strong><small>{selectedNode.isRecursive ? 'This CTE references itself via UNION ALL' : 'No circular dependencies found'}</small></div></div><ColumnInspector node={selectedNode} selectedIndex={selectedColumn} lineage={columnLineage} onSelect={selectColumn} onViewGraph={() => { setShowInspector(false); setViewportRequest({ kind: 'fit' }); }} />
             <section className="inspect-section"><div className="section-title"><h3>OVERVIEW</h3></div><dl><div><dt>Type</dt><dd className={selectedNode.isRecursive ? 'recursive-type-value' : ''}>{selectedNode.isRecursive ? 'Recursive CTE' : kindLabel[selectedNode.kind]}</dd></div><div><dt>Columns</dt><dd>{selectedNode.columns || '—'}</dd></div><div><dt>Upstream</dt><dd>{incoming.filter(e => e.kind !== 'recursive').length}</dd></div><div><dt>Downstream</dt><dd>{outgoing.length}</dd></div>{selectedNode.isRecursive && <div><dt>Pattern</dt><dd className="recursive-type-value">Anchor + Recursive</dd></div>}</dl></section>
             <UpstreamDependencies edges={incoming} nodes={result.nodes} onSelect={(id) => { handleSelectNode(id); setMultiSelected(new Set([id])); }} />
             {incoming.some((edge) => edge.condition) && <section className="inspect-section join-section"><div className="section-title"><h3>JOIN CONDITIONS</h3><span>{incoming.filter((edge) => edge.condition).length}</span></div>{incoming.filter((edge) => edge.condition).slice(0, 3).map((edge) => <div className="join-code" key={edge.id}><span>{edge.kind} join</span>{edge.joinColumns?.length ? <div className="join-columns">{edge.joinColumns.map((column) => <b key={column}>⋈ {column}</b>)}</div> : null}<code>{edge.condition}</code></div>)}</section>}
@@ -1291,6 +1022,6 @@ export default function Home() {
         )}
         <footer className="inspector-footer"><span><i />{result.cteCount} CTEs</span>{result.recursiveCount > 0 && <span><i className="recursive" />{result.recursiveCount} recursive</span>}<span><i />{result.joinCount} joins</span><span><i />{result.nodes.filter((n) => n.kind === 'source' || n.kind === 'model').length} sources</span></footer>
       </aside>}
-    </div>{showComparison && <SqlComparison currentSql={sql} parseSql={parseSql} onClose={() => setShowComparison(false)} />}<ProductGuide key={guideTab || 'closed'} activeSection={guideTab} onClose={() => setGuideTab(null)} />{notice && <div className="toast"><span>✓</span>{notice}</div>}
+    </div>{showComparison && <SqlComparison currentSql={sql} onClose={() => setShowComparison(false)} />}<ProductGuide key={guideTab || 'closed'} activeSection={guideTab} onClose={() => setGuideTab(null)} />{notice && <div className="toast"><span>✓</span>{notice}</div>}
   </main>;
 }
