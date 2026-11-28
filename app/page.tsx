@@ -1,10 +1,12 @@
-import Workspace from './Workspace';
+import Link from 'next/link';
+import { exampleSql } from './lib/example-sql';
 import { pageMetadata, siteUrl } from './lib/site-url';
+import './landing.css';
 
 export const metadata = pageMetadata(
   '/',
-  'SQL Lineage Visualizer for dbt | QLineage',
-  'Visualize SQL lineage in your browser. Map tables, dbt models, CTEs, and joins, trace column dependencies, and compare SQL versions.',
+  'Free SQL Lineage Visualizer for dbt | QLineage',
+  'Turn SQL into an interactive lineage graph. Follow sources, CTEs, dbt models, joins, and columns directly in your browser.',
 );
 
 const structuredData = {
@@ -23,7 +25,7 @@ const structuredData = {
       applicationCategory: 'DeveloperApplication',
       operatingSystem: 'Any',
       description: metadata.description,
-      url: siteUrl,
+      url: new URL('/app', siteUrl).href,
       isPartOf: { '@id': siteUrl + '/#website' },
       offers: {
         '@type': 'Offer',
@@ -43,12 +45,111 @@ const structuredData = {
 
 export default function Home() {
   return (
-    <>
+    <div className="landing">
       <script
         type="application/ld+json"
         dangerouslySetInnerHTML={{ __html: JSON.stringify(structuredData).replace(/</g, '\\u003c') }}
       />
-      <Workspace />
-    </>
+      <a className="skip-link" href="#main-content">Skip to content</a>
+      <header className="landing-header">
+        <div className="landing-wrap">
+          <div className="brand">
+            <span className="brand-mark" aria-hidden="true"><i /><i /><i /></span>
+            <strong>QLineage</strong>
+          </div>
+          <nav aria-label="Main navigation">
+            <Link href="/guide" prefetch={false}>Guide</Link>
+            <Link className="landing-button landing-button-secondary" href="/app" prefetch={false}>Open workspace</Link>
+          </nav>
+        </div>
+      </header>
+
+      <main id="main-content" tabIndex={-1}>
+        <section className="landing-hero landing-wrap" aria-labelledby="hero-title">
+          <div className="landing-hero-copy">
+            <h1 id="hero-title">See where your SQL data comes from</h1>
+            <p>Turn a query into an interactive lineage graph. Follow tables, CTEs, and dbt models through joins to the final output.</p>
+            <div className="landing-hero-actions" id="workspace">
+              <Link className="landing-button landing-button-primary" href="/app" prefetch={false}>Open workspace</Link>
+              <a href="#example">See the example</a>
+            </div>
+          </div>
+
+          <figure className="landing-figure">
+            <div className="landing-diagram" aria-hidden="true">
+              <div className="landing-diagram-head">Net revenue by customer</div>
+              <div className="landing-diagram-grid">
+                <div className="landing-node landing-node-source landing-orders">
+                  <span>Source</span>
+                  <code>sales.orders</code>
+                </div>
+                <div className="landing-node landing-node-source landing-refunds">
+                  <span>Source</span>
+                  <code>sales.refunds</code>
+                </div>
+                <div className="landing-node landing-node-cte landing-paid">
+                  <span>CTE</span>
+                  <code>paid_orders</code>
+                </div>
+                <div className="landing-node landing-node-cte landing-totals">
+                  <span>CTE</span>
+                  <code>refunds_by_customer</code>
+                </div>
+                <div className="landing-node landing-node-output">
+                  <span>Final output</span>
+                  <code>customer_id</code>
+                  <code>net_revenue</code>
+                </div>
+              </div>
+            </div>
+            <figcaption>Paid orders and refunds flow through two CTEs into the net revenue calculation.</figcaption>
+          </figure>
+        </section>
+
+        <section className="landing-example" id="example" tabIndex={-1} aria-labelledby="example-title">
+          <div className="landing-wrap landing-example-layout">
+            <div>
+              <h2 id="example-title">Follow an output column back to its sources</h2>
+              <p>In this query, <code>net_revenue</code> subtracts refunds from gross revenue. Select it in the workspace to trace the expression through both CTEs to <code>sales.orders</code> and <code>sales.refunds</code>.</p>
+              <p>To load the same query, select <strong>Try an example</strong> in an empty workspace.</p>
+              <Link href="/guide/column-lineage" prefetch={false}>Read the column lineage guide</Link>
+            </div>
+            <div className="landing-code">
+              <div id="example-code-label">Example SQL</div>
+              <pre tabIndex={0} aria-labelledby="example-code-label"><code>{exampleSql}</code></pre>
+            </div>
+          </div>
+        </section>
+
+        <section className="landing-features landing-wrap" aria-labelledby="features-title">
+          <h2 id="features-title">Review SQL changes in context</h2>
+          <ul>
+            <li>
+              <h3><Link href="/guide/sql-lineage" prefetch={false}>Inspect dependencies</Link></h3>
+              <p>Select a node to see its columns, join conditions, and SQL definition.</p>
+            </li>
+            <li>
+              <h3><Link href="/guide/compare-sql" prefetch={false}>Compare SQL versions</Link></h3>
+              <p>Review what changed in filters, joins, and output expressions before replacing a query.</p>
+            </li>
+            <li>
+              <h3><Link href="/guide/workspace-privacy" prefetch={false}>Keep SQL in your browser</Link></h3>
+              <p>QLineage analyzes SQL locally. You can paste a query or import a file without connecting to a warehouse.</p>
+            </li>
+          </ul>
+        </section>
+      </main>
+
+      <footer className="landing-footer">
+        <div className="landing-wrap">
+          <strong>QLineage</strong>
+          <nav aria-label="Footer">
+            <Link href="/guide#privacy" prefetch={false}>Privacy</Link>
+            <Link href="/guide#contact" prefetch={false}>Contact</Link>
+            <Link href="/app" prefetch={false}>Open workspace</Link>
+          </nav>
+        </div>
+      </footer>
+    </div>
   );
 }

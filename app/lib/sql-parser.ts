@@ -292,23 +292,7 @@ function selectProjections(sql: string, columnAliases: string[] = []) {
       column.inputs = [];
     }
   }
-  return { expressions, columns };
-}
-
-function selectFields(expressions: string[], columns: ColumnProjection[]): ColumnInfo[] {
-  return expressions.map((expression, index) => {
-    const { name } = columns[index];
-    const cast = expression.match(/::\s*([\w\s]+?)(?:\s|$|\)|,)/i)?.[1]?.trim() || expression.match(/\bcast\s*\([\s\S]*?\s+as\s+([\w\s]+?)\)/i)?.[1]?.trim();
-    let type = cast?.toUpperCase();
-    if (!type && /\bcount\s*\(/i.test(expression)) type = 'BIGINT';
-    if (!type && /\b(sum|avg)\s*\(/i.test(expression)) type = 'DECIMAL';
-    if (!type && /\bdate_trunc\s*\(/i.test(expression)) type = 'TIMESTAMP';
-    if (!type && /\b(case|coalesce)\b/i.test(expression) && /'[^']*'/.test(expression)) type = 'VARCHAR';
-    if (!type && /^\d+$/.test(expression)) type = 'INTEGER';
-    if (!type && /^\d+\.\d+$/.test(expression)) type = 'DECIMAL';
-    if (!type && /^'[^']*'$/.test(expression)) type = 'VARCHAR';
-    return { name, type: type || 'UNKNOWN', inferred: Boolean(type) };
-  });
+  return columns;
 }
 
 function extractCtes(sql: string) {
@@ -392,7 +376,7 @@ function referencedColumns(sql: string, ref: { name: string; alias?: string }, s
   });
 
   if (!names.size && scopeRefs.length === 1) unqualifiedProjectionColumns(topLevelSelectList(sql)).forEach((name) => names.add(name));
-  return [...names].map((name) => ({ name, type: 'UNKNOWN', inferred: false }));
+  return [...names].map((name) => ({ name }));
 }
 
 function joinColumns(condition?: string) {
@@ -549,10 +533,10 @@ export function parseSql(sql: string): ParseResult {
   const recursiveCtes = new Set<string>();
   let subquerySequence = 0;
   const collect = (body: string, target: string, columnAliases?: string[]) => {
-    const { expressions, columns: projectedColumns } = selectProjections(body, columnAliases);
+    const projectedColumns = selectProjections(body, columnAliases);
     const scope: ProjectionScope = { columns: projectedColumns, relations: [], incomplete: false };
     projections.set(target, scope);
-    outputFields.set(target, selectFields(expressions, projectedColumns));
+    outputFields.set(target, projectedColumns.map(({ name }) => ({ name })));
     const { masked, definitions } = maskSubqueries(body, () => `__subquery_${subquerySequence++}`);
     definitions.forEach((definition) => {
       subqueries.set(definition.id, { label: definition.label, sql: definition.sql });

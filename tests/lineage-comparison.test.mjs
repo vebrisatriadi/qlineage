@@ -55,14 +55,15 @@ test('keeps predicates for repeated joins and accepts an unaliased dbt join', ()
   assert.equal(relationships[0].after, 'INNER JOIN\nUSING (id)\n\nRIGHT JOIN\nON o.id = r.order_id');
 });
 
-test('shows changed output expressions under the same alias even with the same inferred type', () => {
+test('shows changed output expressions and casts without adding data type labels', () => {
   const result = compare(
-    "SELECT amount - discount AS net, 'OPEN' AS state FROM orders",
-    "SELECT amount - tax as NET, 'open' AS state FROM orders",
+    "SELECT amount - discount AS net, CAST(id AS INT) AS order_id, 'OPEN' AS state FROM orders",
+    "SELECT amount - tax as NET, CAST(id AS BIGINT) AS order_id, 'open' AS state FROM orders",
   );
-  assert.deepEqual(result.outputColumns.map(({ type, before, after }) => ({ type, before, after })), [
-    { type: 'modified', before: 'amount - discount', after: 'amount - tax' },
-    { type: 'modified', before: "'OPEN'", after: "'open'" },
+  assert.deepEqual(result.outputColumns.map(({ type, before, after, detail }) => ({ type, before, after, detail })), [
+    { type: 'modified', before: 'amount - discount', after: 'amount - tax', detail: undefined },
+    { type: 'modified', before: 'CAST(id AS INT)', after: 'CAST(id AS BIGINT)', detail: undefined },
+    { type: 'modified', before: "'OPEN'", after: "'open'", detail: undefined },
   ]);
 });
 
