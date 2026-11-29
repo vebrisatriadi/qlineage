@@ -209,12 +209,13 @@ function isColumnIdentifier(token: string | undefined): token is string {
   return Boolean(token && (isQuotedIdentifier(token) || /^[A-Za-z_][\w$]*$/.test(token)));
 }
 
-function readProjection(expression: string, index: number, alias?: string): ColumnProjection {
+function readProjection(expression: string, index: number): ColumnProjection {
   const normalized = expression.replace(/^(?:distinct|all)\s+/i, '')
     .replace(/^top\s*(?:\(\s*\d+\s*\)|\d+)\s+(?:percent\s+)?(?:with\s+ties\s+)?/i, '');
   const tokens = projectionTokens(normalized);
   const last = tokens.at(-1);
   const beforeLast = tokens.at(-2);
+  let alias: string | undefined;
   let expressionEnd = normalized.length;
   if (last && isColumnIdentifier(last[0])) {
     const explicitAlias = beforeLast?.[0].toLowerCase() === 'as';
@@ -224,7 +225,7 @@ function readProjection(expression: string, index: number, alias?: string): Colu
     const implicitAlias = Boolean(gap && canEndExpression && !projectionKeywords.has(last[0].toLowerCase())
       && !/^(?:precision|varying|with|without|time|zone)$/i.test(last[0]));
     if (explicitAlias || implicitAlias) {
-      alias ??= last[0];
+      alias = last[0];
       expressionEnd = explicitAlias ? beforeLast.index : last.index;
       tokens.splice(explicitAlias ? -2 : -1);
     }
@@ -239,7 +240,15 @@ function readProjection(expression: string, index: number, alias?: string): Colu
   const identifier = alias ?? (identifierPath ? parts.at(-1) : undefined);
   const fallbackName = value.replace(/\s+/g, ' ').split('.').pop()?.replace(/["`]/g, '').trim();
   const name = wildcard ? '*' : cleanName(identifier ?? fallbackName ?? `column_${index + 1}`).replace(/\)$/, '');
-  if (wildcard) return { name, expression: value, inputs: [], issue: 'Wildcard projections need an explicit column list or schema information.' };
+  if (wildcard) {
+    const plain = parts.at(-1) === '*' && parts.slice(0, -1).every((part, position) =>
+      position % 2 === 0 ? isColumnIdentifier(part) : part === '.');
+    return {
+      name, expression: value, inputs: [],
+      wildcard: plain ? parts.filter((_, position) => position % 2 === 0).slice(0, -1) : undefined,
+      issue: plain ? 'Wildcard projections need an explicit column list or schema information.' : 'Wildcard modifiers need an explicit column list.',
+    };
+  }
   if (/\b(?:select|over|within\s+group|extract|interval|collate|at\s+time\s+zone|using|filter|trim|position)\b/i.test(syntax)
     || /(?:\bas|::)\s*\w+\s*</i.test(syntax)
     || /[{}:@?$]/.test(syntax.replaceAll('::', '').replace(/[\w]+\$[\w$]*/g, ''))) {
@@ -284,12 +293,18 @@ function readProjection(expression: string, index: number, alias?: string): Colu
 function selectProjections(sql: string, columnAliases: string[] = []) {
   const branches = topLevelSetBranches(sql);
   const expressions = splitSelectExpressions(topLevelSelectList(branches[0]));
-  const columns = expressions.map((expression, index) => readProjection(expression, index, columnAliases[index]));
+  const columns = expressions.map((expression, index) => readProjection(expression, index));
+  const wildcardIndex = columns.findIndex((column) => column.name === '*');
+  for (const [index, alias] of columnAliases.entries()) {
+    if (wildcardIndex >= 0 && index >= wildcardIndex) break;
+    if (columns[index]) columns[index] = { ...columns[index], name: cleanName(alias), identifier: alias };
+  }
   if (branches.length > 1 || /^\s*(?:\(\s*)?with\b/i.test(stripSqlComments(sql))
     || /;\s*\S/.test(maskSqlQuotes(stripSqlComments(sql)))) {
     for (const column of columns) {
       column.issue ??= 'Set operations, nested WITH clauses, and multiple statements need additional scope analysis.';
       column.inputs = [];
+      column.wildcard = undefined;
     }
   }
   return columns;
@@ -299,7 +314,7 @@ function extractCtes(sql: string) {
   const cleaned = stripSqlComments(sql.replace(/\{%-?[\s\S]*?-?%\}/g, ' ').replace(/\{\{\s*config[\s\S]*?\}\}/gi, ' '));
   const syntax = maskSqlQuotes(cleaned);
   const withIndex = syntax.search(/\bwith\b/i);
-  const ctes: { name: string; quoted: boolean; body: string; start: number; columnAliases: string[] }[] = [];
+  const ctes: { name: string; identifier: string; quoted: boolean; body: string; start: number; columnAliases: string[] }[] = [];
   if (withIndex < 0) return { ctes, finalSql: cleaned };
   let cursor = withIndex + 4;
   const recursive = cleaned.slice(cursor).match(/^\s*recursive\b/i);
@@ -317,20 +332,64 @@ function extractCtes(sql: string) {
       if (char === ')') depth--;
     }
     const columnAliases = match[2] ? splitSelectExpressions(match[2]) : [];
-    ctes.push({ name, quoted: isQuotedIdentifier(match[1]), body: cleaned.slice(open + 1, i - 1).trim(), start: cursor, columnAliases });
+    ctes.push({ name, identifier: match[1], quoted: isQuotedIdentifier(match[1]), body: cleaned.slice(open + 1, i - 1).trim(), start: cursor, columnAliases });
     cursor = i;
     if (!cleaned.slice(cursor).match(/^\s*,/)) break;
   }
   return { ctes, finalSql: ctes.length ? cleaned.slice(cursor).replace(/^\s*,/, '').trim() : cleaned };
 }
 
+function relationOperators(sql: string) {
+  const syntax = maskDbtTemplate(sql);
+  const operators: { start: number; end: number; operator: string; depth: number }[] = [];
+  const scopes: ('select' | 'from' | 'afterFrom' | undefined)[] = [];
+  let depth = 0, consumed = 0, previous = '', beforePrevious = '';
+  for (const token of sqlTokens(syntax)) {
+    if (token.kind === 'comment' || token.start < consumed) continue;
+    const word = token.text.toLowerCase();
+    if (word === ')' || word === ']') {
+      scopes[depth] = undefined;
+      depth = Math.max(0, depth - 1);
+    } else if (word === '(' || word === '[') {
+      depth++;
+    } else if (token.kind === 'code' && previous !== '.') {
+      if (word === 'select') scopes[depth] = 'select';
+      if (/^(?:where|group|having|qualify|window|order|limit|offset|fetch|union|intersect|except|;)$/.test(word)
+        && scopes[depth] === 'from') scopes[depth] = 'afterFrom';
+      const comparison = previous === 'distinct' && (beforePrevious === 'is' || beforePrevious === 'not');
+      if (word === 'from' && !comparison && scopes[depth] === 'select') {
+        scopes[depth] = 'from';
+        operators.push({ start: token.start, end: token.end, operator: 'from', depth });
+      } else if (scopes[depth] === 'from') {
+        const join = /^(?:natural\s+)?(?:(?:left|right|full|inner|cross)(?:\s+(?:outer|semi|anti))?\s+)?join\b/i.exec(syntax.slice(token.start));
+        if (word === ',' || join) {
+          const operator = join?.[0].toLowerCase() ?? ',';
+          consumed = token.start + operator.length;
+          operators.push({ start: token.start, end: consumed, operator, depth });
+        }
+      }
+    }
+    beforePrevious = previous;
+    previous = token.kind === 'code' ? word : '';
+  }
+  return operators;
+}
+
 function maskSubqueries(sql: string, createId: () => string) {
   const definitions: { id: string; label: string; sql: string; type: 'relation' | 'filter'; operator: string }[] = [];
   const syntax = maskSqlQuotes(sql);
-  const relation = /\b(from|(?:(left|right|full|inner|cross)\s+)?join|in|exists)\s*\(/gi;
-  let match: RegExpExecArray | null, cursor = 0, masked = '';
-  while ((match = relation.exec(syntax))) {
-    const open = relation.lastIndex - 1;
+  const candidates = [
+    ...relationOperators(sql).flatMap(({ end, operator }) => {
+      const opening = /^\s*\(/.exec(syntax.slice(end));
+      return opening ? [{ open: end + opening[0].length - 1, operator }] : [];
+    }),
+    ...[...syntax.matchAll(/\b(in|exists)\s*\(/gi)].map((match) => ({
+      open: match.index + match[0].length - 1, operator: match[1].toLowerCase(),
+    })),
+  ].sort((left, right) => left.open - right.open);
+  let cursor = 0, masked = '';
+  for (const { open, operator } of candidates) {
+    if (open < cursor) continue;
     let depth = 1, index = open + 1;
     for (; index < syntax.length && depth > 0; index++) {
       const char = syntax[index];
@@ -340,25 +399,21 @@ function maskSubqueries(sql: string, createId: () => string) {
     const body = sql.slice(open + 1, index - 1).trim();
     if (!/^\s*(select|with)\b/i.test(body)) continue;
     const id = createId();
-    const operator = match[1].toLowerCase();
     const type = /^(in|exists)$/.test(operator) ? 'filter' : 'relation';
     const alias = sql.slice(index).match(/^\s+(?:as\s+)?([\w"`-]+)/i)?.[1];
     const number = id.match(/(\d+)$/)?.[1] || String(definitions.length + 1);
     definitions.push({ id, label: type === 'filter' ? `${operator.toUpperCase()} subquery ${number}` : alias ? `${cleanName(alias)} (subquery)` : `Subquery ${number}`, sql: body, type, operator });
     masked += sql.slice(cursor, open) + ' ' + id + ' ';
     cursor = index;
-    relation.lastIndex = index;
   }
   return { masked: masked + sql.slice(cursor), definitions };
 }
 
-function referencedColumns(sql: string, ref: { name: string; alias?: string }, scopeRefs: { name: string }[]) {
+function referencedColumns(sql: string, ref: RelationReference, scopeRefs: RelationReference[], branches: { sql: string; refs: RelationReference[] }[]) {
   const names = new Set<string>();
   const targetName = ref.name.toLowerCase();
-  const branches = topLevelSetBranches(sql);
 
-  branches.forEach((branch) => {
-    const { refs: branchRefs } = references(branch);
+  branches.forEach(({ sql: branch, refs: branchRefs }) => {
     const matchingRefs = branchRefs.filter((branchRef) => branchRef.name.toLowerCase() === targetName);
     if (!matchingRefs.length) return;
     const selectList = topLevelSelectList(branch);
@@ -418,6 +473,7 @@ function joinFieldLabels(condition?: string, alias?: string) {
 
 type RelationReference = {
   name: string;
+  identifier?: string;
   quoted: boolean;
   alias?: string;
   qualifiers: string[];
@@ -438,65 +494,44 @@ function references(sql: string, subqueries = new Map<string, { label: string; s
     const names = [...argumentsText.matchAll(/['"]([^'"]+)['"]/g)].map((match) => match[1]);
     const isSource = macro.toLowerCase() === 'source';
     const name = isSource ? (names.length >= 2 ? `${names[0]}.${names[1]}` : undefined) : names.at(-1);
-    if (!name) return isSource ? 'dbt_unknown_source' : 'dbt_unknown_ref';
+    if (!name) return match;
     const token = `dbt_${isSource ? 'source' : 'ref'}_${dbt.size}`;
     dbt.set(token, { name, kind: isSource ? 'source' : 'model' });
     return token;
   });
-  const syntax = maskSqlQuotes(normalized);
-  const operatorPattern = /\b(?:from|(?:natural\s+)?(?:(?:left|right|full|inner|cross)(?:\s+(?:outer|semi|anti))?\s+)?join)(?=\s)/gi;
-  const relationPattern = /\s+(@[^\s,;)]+|(?:`[^`]+`|"(?:[^"]|"")+"|[\w$-]+)(?:\.(?:`[^`]+`|"(?:[^"]|"")+"|[\w$-]+))*)(?:\s+(?:as\s+)?(?!(?:at|before|changes|for|tablesample|on|using|natural|left|right|full|inner|outer|semi|anti|cross|join|where|group|order|having|qualify|window|limit|union|intersect|except|offset|fetch)\b)(`[^`]+`|"(?:[^"]|"")+"|[\w$-]+))?/iy;
+  const relationPattern = /\s*(@[^\s,;)]+|(?:`[^`]+`|"(?:[^"]|"")+"|[\w$-]+)(?:\.(?:`[^`]+`|"(?:[^"]|"")+"|[\w$-]+))*)(?:\s+(?:as\s+)?(?!(?:at|before|changes|for|tablesample|on|using|natural|left|right|full|inner|outer|semi|anti|cross|join|where|group|order|having|qualify|window|limit|union|intersect|except|offset|fetch)\b)(`[^`]+`|"(?:[^"]|"")+"|[\w$-]+))?/iy;
   const outerRefs = new Set<RelationReference>();
-  let scan = 0, depth = 0, inRelations = false;
-  let keyword: RegExpExecArray | null;
-  while ((keyword = operatorPattern.exec(syntax))) {
-    if (/[\w$.]/.test(syntax[keyword.index - 1] ?? '')) continue;
-    if (scope) {
-      while (scan < keyword.index) {
-        const character = syntax[scan++];
-        if (character === '(' || character === '[') depth++;
-        if (character === ')' || character === ']') depth--;
-      }
-    }
-    if (keyword[0].toLowerCase() === 'from' && /\bis\s+(?:not\s+)?distinct\s*$/i.test(syntax.slice(0, keyword.index))) continue;
-    const isOuter = scope && depth === 0;
-    if (isOuter && !inRelations) {
-      inRelations = true;
-      const tail = syntax.slice(keyword.index);
-      let relationDepth = 0;
-      for (let index = 0; index < tail.length; index++) {
-        const character = tail[index];
-        if (character === '(' || character === '[') relationDepth++;
-        if (character === ')' || character === ']') relationDepth--;
-        if (relationDepth !== 0) continue;
-        if (character === ',') scope.incomplete = true;
-        if (character === ';' || (!/[\w$.]/.test(tail[index - 1] ?? '') &&
-          /^(?:where|qualify|having|limit|window|(?:group|order)\s+by)\b/i.test(tail.slice(index)))) break;
-      }
-    }
-    relationPattern.lastIndex = operatorPattern.lastIndex;
+  const issues = new Set<string>();
+  for (const { end, operator, depth } of relationOperators(normalized)) {
+    const isOuter = depth === 0;
+    const after = operator === ',' ? 'a FROM-list comma' : operator.replace(/\s+/g, ' ').toUpperCase();
+    const report = (reason: string) => {
+      issues.add(reason);
+      if (scope && isOuter) scope.incomplete = true;
+    };
+    relationPattern.lastIndex = end;
     const match = relationPattern.exec(normalized);
     if (!match) {
-      if (isOuter) scope.incomplete = true;
+      report(`A relation after ${after} could not be identified.`);
       continue;
     }
-    operatorPattern.lastIndex = relationPattern.lastIndex;
     const rawToken = match[1];
     const raw = cleanName(rawToken);
     const quoted = isQuotedIdentifier(rawToken);
     const unsupported = !quoted && /^(select|unnest|lateral|flatten|table|values|generator|generate_series|generate_array|sequence|range|explode|posexplode|inline|json_table|xmltable|openrowset|openquery|changetable|containstable|freetexttable|predict)$/i.test(raw);
-    if (unsupported || normalized[match.index + match[0].length] === '(') {
-      if (isOuter) scope.incomplete = true;
+    const rawEnd = end + match[0].indexOf(rawToken) + rawToken.length;
+    if (unsupported || /^\s*\(/.test(normalized.slice(rawEnd))) {
+      report(`The relation or table function ${raw} after ${after} could not be mapped.`);
       continue;
     }
     const token = dbt.get(raw);
     const isFileBackedSource = /^(?:delta|parquet|orc|avro|json|csv|text|binaryfile)\.`/i.test(rawToken);
-    const operator = keyword[0].toLowerCase();
     const joinWord = operator.match(/\b(left|right|full|inner|cross)\b/)?.[1];
-    const join = operator === 'from' ? 'from' : ((joinWord || 'inner') as JoinKind);
+    const join = operator === 'from' || operator === ',' ? 'from' : ((joinWord || 'inner') as JoinKind);
     const joinOperator = join === 'from' ? undefined : operator.replace(/\s+/g, ' ').replace(' outer ', ' ')
       .replace(/^(natural )?join$/, '$1inner join').toUpperCase();
     const predicate = join === 'from' || join === 'cross' ? undefined : joinPredicate(normalized, relationPattern.lastIndex);
+    if (scope && isOuter && (operator.startsWith('natural') || predicate?.clause === 'USING')) scope.mergesJoinColumns = true;
     const usingColumns = predicate?.clause === 'USING' ? predicate.value.match(/^\(([\s\S]*)\)$/)?.[1] : undefined;
     let condition = predicate?.clause === 'USING' ? 'USING ' + predicate.value : predicate?.value;
     if (condition && subqueries.size) {
@@ -510,22 +545,23 @@ function references(sql: string, subqueries = new Map<string, { label: string; s
     const qualifier = token?.name ?? rawToken;
     const qualifierParts = qualifier.match(/`[^`]+`|"(?:[^"]|"")+"|[^.]+/g) ?? [qualifier];
     const qualifiers = match[2] ? [match[2]] : [qualifier, qualifierParts.at(-1)!];
-    const ref = { name, quoted, alias: match[2] ? cleanName(match[2]) : undefined, qualifiers, kind: token?.kind || (isFileBackedSource ? 'source' : subqueries.has(raw) ? 'subquery' : 'cte'), join, joinOperator, condition, joinColumns: joinColumns || undefined } satisfies RelationReference;
+    const ref = { name, identifier: token ? undefined : rawToken, quoted, alias: match[2] ? cleanName(match[2]) : undefined, qualifiers, kind: token?.kind || (isFileBackedSource ? 'source' : subqueries.has(raw) ? 'subquery' : 'cte'), join, joinOperator, condition, joinColumns: joinColumns || undefined } satisfies RelationReference;
     refs.push(ref);
     if (isOuter) outerRefs.add(ref);
   }
-  return { refs, outerRefs };
+  return { refs, outerRefs, issues };
 }
 
 export function parseSql(sql: string): ParseResult {
   const projections = new Map<string, ProjectionScope>();
-  if (!sql.trim()) return { nodes: [], edges: [], projections, cteCount: 0, joinCount: 0, recursiveCount: 0 };
+  const relationIssues: ParseResult['relationIssues'] = [];
+  if (!sql.trim()) return { nodes: [], edges: [], projections, relationIssues, cteCount: 0, joinCount: 0, recursiveCount: 0 };
   const { ctes, finalSql } = extractCtes(sql);
   const declaredCtes = new Map(ctes.map((cte) => [cte.name, cte]));
   const unquotedCtes = new Map(ctes.filter((cte) => !cte.quoted).map((cte) => [cte.name.toLowerCase(), cte]));
   const rawEdges: Omit<FlowEdge, 'id'>[] = [];
   const joinConditionsByTarget = new Map<string, { condition: string; joinColumns?: string[] }[]>();
-  const external = new Map<string, { kind: NodeKind; label: string }>();
+  const external = new Map<string, { kind: NodeKind; label: string; sqlIdentifier?: string }>();
   const externalFields = new Map<string, ColumnInfo[]>();
   const outputFields = new Map<string, ColumnInfo[]>();
   const aliasesByNode = new Map<string, Set<string>>();
@@ -534,7 +570,7 @@ export function parseSql(sql: string): ParseResult {
   let subquerySequence = 0;
   const collect = (body: string, target: string, columnAliases?: string[]) => {
     const projectedColumns = selectProjections(body, columnAliases);
-    const scope: ProjectionScope = { columns: projectedColumns, relations: [], incomplete: false };
+    const scope: ProjectionScope = { columns: projectedColumns, relations: [], incomplete: false, columnAliases };
     projections.set(target, scope);
     outputFields.set(target, projectedColumns.map(({ name }) => ({ name })));
     const { masked, definitions } = maskSubqueries(body, () => `__subquery_${subquerySequence++}`);
@@ -543,7 +579,13 @@ export function parseSql(sql: string): ParseResult {
       if (definition.type === 'filter') rawEdges.push({ from: definition.id, to: target, kind: 'filter', condition: `${definition.operator.toUpperCase()} (subquery)` });
       collect(definition.sql, definition.id);
     });
-    const { refs: scopeRefs, outerRefs } = references(masked, subqueries, scope);
+    const { refs: scopeRefs, outerRefs, issues } = references(masked, subqueries, scope);
+    if (/^\s*with\b/i.test(body)) {
+      issues.add('This nested WITH clause needs additional scope analysis.');
+      scope.incomplete = true;
+    }
+    for (const reason of issues) relationIssues.push({ nodeId: target, reason });
+    const branches = topLevelSetBranches(masked).map((sql, _, parts) => ({ sql, refs: parts.length === 1 ? scopeRefs : references(sql).refs }));
     scopeRefs.forEach((ref) => {
       const cte = ref.kind === 'cte'
         ? declaredCtes.get(ref.name) ?? (ref.quoted ? undefined : unquotedCtes.get(ref.name.toLowerCase()))
@@ -568,8 +610,8 @@ export function parseSql(sql: string): ParseResult {
       if (sourceAlias) aliases.add(sourceAlias.toLowerCase());
       aliasesByNode.set(from, aliases);
       if (!cte && !subqueries.has(from)) {
-        external.set(from, { label: ref.name, kind: ref.kind === 'cte' ? 'source' : ref.kind });
-        const fields = referencedColumns(masked, ref, scopeRefs);
+        external.set(from, { label: ref.name, sqlIdentifier: ref.identifier, kind: ref.kind === 'cte' ? 'source' : ref.kind });
+        const fields = referencedColumns(masked, ref, scopeRefs, branches);
         externalFields.set(from, [...new Map([...(externalFields.get(from) || []), ...fields].map((field) => [field.name, field])).values()]);
       }
       rawEdges.push({ from, to: target, kind: ref.join, condition: ref.condition, joinClauses, joinColumns: columns, sourceAlias });
@@ -594,9 +636,9 @@ export function parseSql(sql: string): ParseResult {
     cache.set(id, depth); return depth;
   };
   const all = [
-    ...[...external].map(([id, { kind, label }]) => { const fields = externalFields.get(id) || []; return { id, label, kind, isRecursive: false, sql: '', columns: fields.length, fields, joinFields: [] as string[] }; }),
+    ...[...external].map(([id, relation]) => { const fields = externalFields.get(id) || []; return { id, ...relation, isRecursive: false, sql: '', columns: fields.length, fields, joinFields: [] as string[] }; }),
     ...[...subqueries].map(([id, subquery]) => { const fields = outputFields.get(id)!; return { id, label: subquery.label, kind: 'subquery' as NodeKind, isRecursive: false, sql: subquery.sql, columns: fields.length, fields, joinFields: [] as string[] }; }),
-    ...ctes.map((cte) => { const fields = outputFields.get(cte.name)!; return { id: cte.name, label: cte.name, kind: 'cte' as NodeKind, isRecursive: recursiveCtes.has(cte.name), sql: cte.body, columns: fields.length, fields, joinFields: [] as string[] }; }),
+    ...ctes.map((cte) => { const fields = outputFields.get(cte.name)!; return { id: cte.name, label: cte.name, sqlIdentifier: cte.identifier, kind: 'cte' as NodeKind, isRecursive: recursiveCtes.has(cte.name), sql: cte.body, columns: fields.length, fields, joinFields: [] as string[] }; }),
     (() => { const fields = outputFields.get('FINAL OUTPUT')!; return { id: 'FINAL OUTPUT', label: 'FINAL OUTPUT', kind: 'output' as NodeKind, isRecursive: false, sql: finalSql, columns: fields.length, fields, joinFields: [] as string[] }; })(),
   ];
   const nonOutputNodes = all.filter((node) => node.id !== 'FINAL OUTPUT');
@@ -664,5 +706,5 @@ export function parseSql(sql: string): ParseResult {
       });
     });
   });
-  return { nodes, edges, projections, cteCount: ctes.length, joinCount: edges.filter((edge) => !['from', 'filter', 'recursive'].includes(edge.kind)).length, recursiveCount: recursiveCtes.size };
+  return { nodes, edges, projections, relationIssues, cteCount: ctes.length, joinCount: edges.filter((edge) => !['from', 'filter', 'recursive'].includes(edge.kind)).length, recursiveCount: recursiveCtes.size };
 }

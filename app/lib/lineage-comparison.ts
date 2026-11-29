@@ -1,4 +1,8 @@
-import type { FlowEdge, FlowNode, ParseResult } from './lineage-types';
+import { traceColumn } from './column-lineage.ts';
+import type { ProjectionLocation } from './column-lineage.ts';
+import type { ColumnProjection, FlowEdge, FlowNode, ParseResult } from './lineage-types';
+import { applyRelationSchema } from './relation-schema.ts';
+import type { RelationSchema } from './relation-schema.ts';
 import { parseSql, validateSql } from './sql-parser.ts';
 import { normalizeSql, selectFilters } from './sql-syntax.ts';
 
@@ -26,9 +30,16 @@ export type LineageComparison = {
   relationships: LineageChange[];
   filters: LineageChange[];
   outputColumns: LineageChange[];
+  affectedOutputs: AffectedOutput[];
 };
 
-function indexItems(items: ComparedItem[]) {
+export type AffectedOutput = {
+  id: string;
+  label: string;
+  changes: { id: string; path: string[]; before: string; after: string }[];
+};
+
+function indexItems<T extends ComparedItem>(items: T[]) {
   const occurrences = new Map<string, number>();
   return new Map(items.map((item) => {
     const index = occurrences.get(item.key) ?? 0;
@@ -123,20 +134,22 @@ function filtersOf(result: ParseResult): ComparedItem[] {
   });
 }
 
-function outputColumnsOf(result: ParseResult): ComparedItem[] {
+function projectionKey(projection: ColumnProjection | undefined, name: string, index: number) {
+  if (projection?.identifier) return 'name:' + normalizeSql(projection.identifier);
+  if (name === '*') return '*';
+  return projection ? 'position:' + index : 'name:' + normalizeSql(name);
+}
+
+function outputColumnsOf(result: ParseResult) {
   const output = result.nodes.find((node) => node.kind === 'output');
   if (!output) return [];
   const columns = result.projections.get(output.id)?.columns;
   return output.fields.map((field, index) => {
     const projection = columns?.[index];
-    const identifier = projection?.identifier;
-    const key = identifier ? 'name:' + normalizeSql(identifier)
-      : field.name === '*' ? '*'
-      : projection ? 'position:' + index
-      : 'name:' + normalizeSql(field.name);
     const expression = projection?.expression;
     return {
-      key,
+      key: projectionKey(projection, field.name, index),
+      index,
       label: field.name,
       sql: expression,
       signature: normalizeSql(expression),
@@ -144,20 +157,121 @@ function outputColumnsOf(result: ParseResult): ComparedItem[] {
   });
 }
 
+function locationKey({ nodeId, index }: ProjectionLocation) {
+  return JSON.stringify([nodeId, index]);
+}
+
+function impactNodeKey(node: FlowNode) {
+  return [node.kind, node.sqlIdentifier ? normalizeSql(node.sqlIdentifier) : node.label];
+}
+
+function indexProjectionSteps(result: ParseResult) {
+  const nodes = new Map(result.nodes.map((node) => [node.id, node]));
+  const locations = new Map<string, { id: string; label: string; expression: string }>();
+  for (const [nodeId, scope] of result.projections) {
+    const node = nodes.get(nodeId);
+    if (!node) continue;
+    const nodeIdentity = impactNodeKey(node);
+    const occurrences = new Map<string, number>();
+    scope.columns.forEach((column, index) => {
+      const name = projectionKey(column, column.name, index);
+      const occurrence = occurrences.get(name) ?? 0;
+      occurrences.set(name, occurrence + 1);
+      locations.set(locationKey({ nodeId, index }), {
+        id: JSON.stringify([...nodeIdentity, name, occurrence]),
+        label: node.label + '.' + column.name,
+        expression: column.expression,
+      });
+    });
+  }
+  return { nodes, locations };
+}
+
+function outputPathSteps(result: ParseResult, root: ProjectionLocation, { nodes, locations }: ReturnType<typeof indexProjectionSteps>) {
+  const trace = traceColumn(result, root.nodeId, root.index);
+  const steps = new Map<string, { path: string[]; expression: string; inputs: string; inputSignature: string }>();
+  if (!trace) return { steps, fullyResolved: false };
+
+  const upstream = new Map<string, ProjectionLocation[]>();
+  const sources = new Map<string, Map<string, string>>();
+  for (const dependency of trace.dependencies) {
+    const key = locationKey(dependency.to);
+    if (!upstream.has(key)) upstream.set(key, []);
+    upstream.get(key)!.push(dependency.from);
+  }
+  for (const dependency of trace.sourceDependencies) {
+    const key = locationKey(dependency.to);
+    const node = nodes.get(dependency.nodeId);
+    if (!node) continue;
+    if (!sources.has(key)) sources.set(key, new Map());
+    const signature = JSON.stringify([...impactNodeKey(node), normalizeSql(dependency.identifier)]);
+    sources.get(key)!.set(signature, node.label + '.' + dependency.column);
+  }
+  const visited = new Set<string>();
+  const queue = [{ location: root, downstream: [] as string[] }];
+  for (const { location, downstream } of queue) {
+    const key = locationKey(location);
+    if (visited.has(key)) continue;
+    visited.add(key);
+    const step = locations.get(key);
+    if (!step) continue;
+    const path = [step.label, ...downstream];
+    const inputs = new Map(sources.get(key));
+    for (const location of upstream.get(key) ?? []) {
+      const parent = locations.get(locationKey(location));
+      if (parent) inputs.set(parent.id, parent.label);
+      queue.push({ location, downstream: path });
+    }
+    steps.set(step.id, { path, expression: step.expression, inputs: [...inputs.values()].sort().join('\n'), inputSignature: JSON.stringify([...inputs.keys()].sort()) });
+  }
+  return { steps, fullyResolved: trace.unresolved.length === 0 };
+}
+
+function affectedOutputColumns(previous: ParseResult, current: ParseResult, beforeColumns: ReturnType<typeof outputColumnsOf>, afterColumns: ReturnType<typeof outputColumnsOf>) {
+  const beforeByKey = indexItems(beforeColumns);
+  const beforeOutput = previous.nodes.find((node) => node.kind === 'output');
+  const currentOutput = current.nodes.find((node) => node.kind === 'output');
+  const impacts: AffectedOutput[] = [];
+  if (!beforeOutput || !currentOutput) return impacts;
+  const previousSteps = indexProjectionSteps(previous);
+  const currentSteps = indexProjectionSteps(current);
+  for (const [id, after] of indexItems(afterColumns)) {
+    const before = beforeByKey.get(id);
+    if (!before || before.signature !== after.signature) continue;
+    const oldTrace = outputPathSteps(previous, { nodeId: beforeOutput.id, index: before.index }, previousSteps);
+    const newTrace = outputPathSteps(current, { nodeId: currentOutput.id, index: after.index }, currentSteps);
+    const changes: AffectedOutput['changes'] = [];
+    for (const [stepId, step] of newTrace.steps) {
+      const old = oldTrace.steps.get(stepId);
+      if (!old) continue;
+      if (normalizeSql(old.expression) !== normalizeSql(step.expression)) {
+        changes.push({ id: stepId, path: step.path, before: old.expression, after: step.expression });
+      } else if (oldTrace.fullyResolved && newTrace.fullyResolved && old.inputSignature !== step.inputSignature) {
+        changes.push({ id: stepId, path: step.path, before: old.inputs, after: step.inputs });
+      }
+    }
+    if (changes.length) impacts.push({ id, label: after.label, changes });
+  }
+  return impacts;
+}
+
 export function compareLineage(previous: ParseResult, current: ParseResult): LineageComparison {
+  const beforeColumns = outputColumnsOf(previous);
+  const afterColumns = outputColumnsOf(current);
   return {
     nodes: compareItems(nodesOf(previous), nodesOf(current)),
     relationships: compareItems(relationshipsOf(previous), relationshipsOf(current)),
     filters: compareItems(filtersOf(previous), filtersOf(current)),
-    outputColumns: compareItems(outputColumnsOf(previous), outputColumnsOf(current)),
+    outputColumns: compareItems(beforeColumns, afterColumns),
+    affectedOutputs: affectedOutputColumns(previous, current, beforeColumns, afterColumns),
   };
 }
 
-export function compareSqlVersions(baselineSql: string, nextSql: string) {
+export function compareSqlVersions(baselineSql: string, nextSql: string, schema: RelationSchema = {}) {
   const baselineErrors = validateSql(baselineSql);
   const nextErrors = validateSql(nextSql);
   const comparison = baselineErrors.length || nextErrors.length
     ? null
-    : compareLineage(parseSql(baselineSql), parseSql(nextSql));
+    : compareLineage(applyRelationSchema(parseSql(baselineSql), schema), applyRelationSchema(parseSql(nextSql), schema));
   return { baselineErrors, nextErrors, comparison };
 }

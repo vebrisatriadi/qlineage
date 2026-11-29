@@ -20,14 +20,14 @@ QLineage turns a SQL statement into an interactive graph of sources, dbt referen
 | **Column lineage** | Select a projected column to see the source columns and intermediate projections that feed its expression. |
 | **Version comparison** | Validates both SQL versions and shows before-and-after snippets for changes to filters, joins, and output expressions. |
 | **SQL guardrails** | Blocks common structural errors, including duplicate CTE names, and flags `SELECT *` as a review warning. |
-| **Workspace recovery** | Saves the latest workspace locally and supports portable JSON backups. |
+| **Saved queries** | Keeps named queries, their graph layouts, and optional schemas in the browser, with portable JSON backups. |
 | **Shareable output** | Exports the graph as SVG, PNG, or JPG for design docs and pull requests. |
 
 ## Privacy and data handling
 
 QLineage analyzes SQL in the browser. It does not execute a query, connect to Snowflake, BigQuery, Redshift, Databricks, PostgreSQL, or another warehouse, and does not send pasted SQL to an application server.
 
-The active workspace is stored in the browser's IndexedDB database. Theme preference is stored in `localStorage`. Use **Backup** to download a JSON snapshot or import a previous backup from the editor.
+Named queries are stored in the browser's IndexedDB database. Theme preference is stored in `localStorage`. Use **Backup** to download the current query or **Import file** to restore a previous backup into the current query.
 
 ## Quick start
 
@@ -53,8 +53,8 @@ If you do not use `nvm`, install Node `24.22.1` or a compatible `24.x` release b
 1. **Add SQL** — paste a query, import a `.sql` file, or choose **Try an example** in an empty workspace.
 2. **Visualize** — QLineage validates the input and renders the dependency graph.
 3. **Explore** — choose a search result to center its node, or select **Fit** to frame the full graph. Inspect columns and joins on the selected node, and enable **Trace** to show its upstream and downstream dependencies.
-4. **Review a change** — choose **Compare**, provide baseline and revised SQL, then review the changed filters, joins, expressions, and nodes before replacing a query.
-5. **Save the result** — export an image for documentation or download a JSON backup to restore the editable workspace later.
+4. **Review a change** — choose **Compare**, provide baseline and revised SQL, and review changed filters, joins, expressions, and affected output columns. Expand an affected output to see the changed upstream expression or source and its dependency path.
+5. **Switch or save a query** — choose the current query name in the editor to create, rename, or open a saved query. The editor shows autosave status. Export an image for documentation or download a JSON backup to move the current query between browser profiles.
 
 ## Supported SQL patterns
 
@@ -62,12 +62,14 @@ QLineage recognizes common analytics-query constructs across PostgreSQL, Snowfla
 
 - `WITH` and `WITH RECURSIVE` CTEs
 - Nested subqueries and set operations
-- Table and alias references
+- Table and alias references, including comma-separated `FROM` lists
 - `JOIN ... ON` and `JOIN ... USING` relationships
 - Projections, aliases, aggregates, and casts
 - dbt `ref()` and `source()` references
 
-Select a column in **Final output columns** to trace its projection through CTEs and subqueries. Ambiguous inputs, schema-dependent wildcards, and unsupported expressions are marked unresolved. Column lineage tracks inputs to the selected expression. Use **Trace** to inspect table dependencies such as joins and filters.
+Select a column in **Final output columns** to trace its projection through CTEs and subqueries. Expand **Partial lineage** above the graph to see which SQL dependencies could not be mapped. Column lineage tracks inputs to the selected expression. Use **Trace** to inspect table dependencies such as joins and filters.
+
+Open **Schema** to paste or import JSON for the current query. Use the source labels shown on the graph and list columns in source order. For example, `{"sales.orders":["id","user_id","amount"],"users":["id","email"]}` lets QLineage expand simple `SELECT *` projections and resolve unqualified columns when only one known relation contains them. Wildcard modifiers, merged join columns, and inputs with insufficient schema can remain unresolved.
 
 It is a structural analyzer rather than a database compiler. Generated SQL, macros with runtime branches, stored procedures, temporary objects, schema-derived wildcard columns, and vendor-specific syntax can require confirmation in the warehouse, dbt manifest, catalog, or test suite.
 
@@ -95,7 +97,7 @@ flowchart LR
   Workspace[IndexedDB workspace] <--> SQL
 ```
 
-The parser and visualizer run on the client. Browser persistence only stores the current query, the last visualized query, and graph layout. The graph remains useful offline after the application bundle has loaded.
+The parser and visualizer run on the client. Each saved query has a name, draft SQL, last visualized SQL, graph layout, and optional schema. The graph remains useful offline after the application bundle has loaded.
 
 ## Project structure
 

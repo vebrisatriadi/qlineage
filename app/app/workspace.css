@@ -525,3 +525,83 @@
 @media (max-width: 480px) {
   .canvas-toolbar { --toolbar-padding: 8px; }
 }
+
+.saved-query-tools {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(5rem, auto);
+  align-items: center;
+  gap: 8px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--line);
+}
+
+.saved-query-tools > button { min-height: 32px; font-size: .75rem; }
+.saved-query-tools .current-query-button {
+  display: block;
+  min-width: 0;
+  padding-right: 1.45rem;
+  position: relative;
+  overflow: hidden;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.current-query-button > span { position: absolute; inset-inline-end: 8px; }
+.query-save-status { max-width: 7.5rem; color: var(--muted); font-size: .75rem; text-align: right; }
+.query-save-error, .workspace-form-error { color: #943e34; }
+.theme-dark .query-save-error, .theme-dark .workspace-form-error { color: #f3a99d; }
+.retry-save { border: 0; padding: 2px 0 2px 6px; background: transparent; color: inherit; cursor: pointer; text-decoration: underline; }
+
+.lineage-warning {
+  flex: none;
+  border-bottom: 1px solid #efdcad;
+  background: #fff9ed;
+  color: #765314;
+  font-size: .8125rem;
+  line-height: 1.5;
+}
+.lineage-warning summary { padding: 7px 12px; cursor: pointer; }
+.lineage-warning summary span { margin-inline-start: 8px; }
+.lineage-warning ul { max-height: 8rem; overflow: auto; margin: 0; padding: 0 14px 10px 29px; list-style: disc; }
+.lineage-warning li { overflow-wrap: anywhere; }
+.lineage-warning code { font-weight: 700; }
+.theme-dark .lineage-warning { border-color: #634a1e; background: #2b2315; color: #edcc87; }
+
+.workspace-dialog { width: min(34rem, 100%); }
+.workspace-dialog-content { display: grid; gap: 10px; padding: 16px 24px 20px; }
+.workspace-dialog-content p { margin: 0; font-size: .875rem; line-height: 1.5; }
+.workspace-dialog-content label { font-size: .875rem; font-weight: 700; }
+.workspace-dialog-content textarea, .workspace-query-form input {
+  width: 100%; padding: 9px 10px; border: 1px solid var(--line); border-radius: 7px;
+  background: var(--paper); color: var(--ink); font-size: .875rem;
+}
+.workspace-dialog-content textarea { resize: vertical; font-family: var(--font-geist-mono), monospace; line-height: 1.5; }
+.workspace-dialog-content textarea[aria-invalid="true"] { border-color: #a84739; }
+.workspace-dialog-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
+.workspace-dialog-actions > * { min-height: 36px; }
+.workspace-dialog-actions > label:first-child { margin-inline-end: auto; }
+.workspace-dialog button:disabled, .editor-panel button:disabled { opacity: .55; cursor: default; }
+.workspace-query-form { display: grid; gap: 10px; }
+.saved-query-list { display: grid; gap: 5px; max-height: 15rem; margin: 0; padding: 2px; overflow: auto; list-style: none; }
+.saved-query-list button {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; min-height: 40px;
+  padding: 7px 10px; border: 1px solid var(--line); border-radius: 6px;
+  background: var(--panel); color: var(--ink); text-align: left; overflow-wrap: anywhere; cursor: pointer;
+}
+.saved-query-list button[aria-current="true"], .saved-query-list button:hover:not(:disabled) {
+  border-color: var(--green); background: var(--mint); opacity: 1;
+}
+.saved-query-list small { color: var(--muted); }
+.delete-query-button { background: #8c4236; }
+
+.comparison-impacts > p { margin: 0 0 8px; color: var(--muted); font-size: .8125rem; }
+.comparison-impacts details { border: 1px solid var(--line); border-radius: 7px; }
+.comparison-impacts summary { padding: 8px 10px; cursor: pointer; overflow-wrap: anywhere; font-size: .875rem; }
+.comparison-impacts details > ul { padding: 0 8px 8px; }
+.comparison-path { display: flex; flex-wrap: wrap; gap: 4px; padding: 8px 10px; font-size: .8125rem; overflow-wrap: anywhere; }
+.comparison-path i { margin-inline-end: 5px; color: var(--muted); font-style: normal; }
+
+@media (max-width: 480px) {
+  .workspace-dialog-content { padding-inline: 14px; }
+  .saved-query-tools { padding-inline: 10px; }
+}

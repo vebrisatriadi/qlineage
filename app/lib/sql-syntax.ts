@@ -48,6 +48,27 @@ export function normalizeSql(sql = '') {
   return JSON.stringify(tokens);
 }
 
+export function identifierName(identifier: string) {
+  return /^(?:"|`)/.test(identifier) ? identifier.slice(1, -1).replace(/(["`])\1/g, '$1') : identifier;
+}
+
+export function sameIdentifier(left: string, right: string) {
+  const leftName = identifierName(left);
+  const rightName = identifierName(right);
+  return left === leftName && right === rightName
+    ? leftName.toLowerCase() === rightName.toLowerCase()
+    : leftName === rightName;
+}
+
+export function identifierParts(qualifier: string) {
+  return qualifier.match(/"(?:[^"]|"")+"|`(?:[^`]|``)+`|[^.]+/g) ?? [];
+}
+
+export function qualifiedMatch(qualifier: string, requested: string[]) {
+  const parts = identifierParts(qualifier);
+  return parts.length === requested.length && parts.every((part, index) => sameIdentifier(part, requested[index]));
+}
+
 function* topLevelTokens(sql: string, start = 0): Generator<SqlToken> {
   let depth = 0;
   for (const token of sqlTokens(sql, start)) {
@@ -107,7 +128,7 @@ export function joinPredicate(sql: string, start: number) {
       end = token.start;
       break;
     }
-    if (word === 'join' && !qualified) {
+    if ((word === 'join' || word === ',') && !qualified) {
       end = token.start;
       break;
     }

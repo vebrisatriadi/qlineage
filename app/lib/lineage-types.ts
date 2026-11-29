@@ -12,6 +12,7 @@ export type ColumnProjection = {
   identifier?: string;
   expression: string;
   inputs: ProjectionInput[];
+  wildcard?: string[];
   issue?: string;
 };
 
@@ -19,11 +20,14 @@ export type ProjectionScope = {
   columns: ColumnProjection[];
   relations: { nodeId: string; qualifiers: string[] }[];
   incomplete: boolean;
+  mergesJoinColumns?: boolean;
+  columnAliases?: string[];
 };
 
 export type FlowNode = {
   id: string;
   label: string;
+  sqlIdentifier?: string;
   kind: NodeKind;
   isRecursive: boolean;
   sql: string;
@@ -50,6 +54,8 @@ export type ParseResult = {
   nodes: FlowNode[];
   edges: FlowEdge[];
   projections: Map<string, ProjectionScope>;
+  relationIssues: { nodeId: string; reason: string }[];
+  sourceColumns?: Map<string, string[]>;
   cteCount: number;
   joinCount: number;
   recursiveCount: number;

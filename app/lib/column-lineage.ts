@@ -1,4 +1,8 @@
 import type { ParseResult, ProjectionScope } from './lineage-types';
+import { matchingSourceColumns } from './relation-schema.ts';
+import { identifierName, qualifiedMatch, sameIdentifier } from './sql-syntax.ts';
+
+export type ProjectionLocation = { nodeId: string; index: number };
 
 export type ColumnLineage = {
   name: string;
@@ -7,24 +11,9 @@ export type ColumnLineage = {
   edgeIds: Set<string>;
   sources: { relation: string; column: string }[];
   unresolved: { context: string; reason: string }[];
+  dependencies: { from: ProjectionLocation; to: ProjectionLocation }[];
+  sourceDependencies: { to: ProjectionLocation; nodeId: string; column: string; identifier: string }[];
 };
-
-function identifierName(identifier: string) {
-  return /^(?:"|`)/.test(identifier) ? identifier.slice(1, -1).replace(/(["`])\1/g, '$1') : identifier;
-}
-
-function sameIdentifier(left: string, right: string) {
-  const leftName = identifierName(left);
-  const rightName = identifierName(right);
-  return left === leftName && right === rightName
-    ? leftName.toLowerCase() === rightName.toLowerCase()
-    : leftName === rightName;
-}
-
-function qualifiedMatch(qualifier: string, requested: string[]) {
-  const parts = qualifier.match(/"(?:[^"]|"")+"|`[^`]+`|[^.]+/g) ?? [];
-  return parts.length === requested.length && parts.every((part, index) => sameIdentifier(part, requested[index]));
-}
 
 function matchingColumns(scope: ProjectionScope, identifier: string) {
   return scope.columns.flatMap((column, index) =>
@@ -41,6 +30,8 @@ export function traceColumn(result: ParseResult, nodeId: string, columnIndex: nu
   const edgeIds = new Set<string>();
   const sources = new Map<string, ColumnLineage['sources'][number]>();
   const unresolved = new Map<string, ColumnLineage['unresolved'][number]>();
+  const dependencies: ColumnLineage['dependencies'] = [];
+  const sourceDependencies: ColumnLineage['sourceDependencies'] = [];
   const visiting = new Set<string>();
   const visited = new Set<string>();
 
@@ -79,8 +70,10 @@ export function traceColumn(result: ParseResult, nodeId: string, columnIndex: nu
       const candidates = scope.relations.filter((relation) => {
         if (qualifier.length) return relation.qualifiers.some((value) => qualifiedMatch(value, qualifier));
         const projection = result.projections.get(relation.nodeId);
-        return !projection || projection.columns.some((field) => field.name === '*' ||
+        if (projection) return projection.columns.some((field) => field.name === '*' ||
           (field.identifier && sameIdentifier(field.identifier, identifier)));
+        const provided = result.sourceColumns?.get(relation.nodeId);
+        return !provided || matchingSourceColumns(provided, identifier).length > 0;
       });
       if (candidates.length !== 1) {
         addIssue(id, input, candidates.length > 1
@@ -97,23 +90,31 @@ export function traceColumn(result: ParseResult, nodeId: string, columnIndex: nu
         continue;
       }
       const upstream = result.projections.get(sourceId);
-      const name = identifierName(identifier);
       if (!upstream) {
+        const provided = result.sourceColumns?.get(sourceId);
+        const matches = provided ? matchingSourceColumns(provided, identifier) : [identifierName(identifier)];
+        if (matches.length !== 1) {
+          addIssue(id, input, matches.length ? 'The schema matches more than one column.' : 'This column is missing from the provided schema.');
+          continue;
+        }
+        const name = matches[0];
         edgeIds.add(edge);
         addColumn(sourceId, name);
         sources.set(JSON.stringify([sourceId, name]), { relation: sourceNode.label, column: name });
+        sourceDependencies.push({ to: { nodeId: id, index }, nodeId: sourceId, column: name, identifier });
         continue;
       }
 
       const matches = matchingColumns(upstream, identifier);
       if (matches.length !== 1) {
-        const hasWildcard = upstream.columns.some((field) => field.name === '*');
-        addIssue(id, input, hasWildcard
-          ? 'The upstream wildcard needs schema information.'
+        const wildcard = upstream.columns.find((field) => field.name === '*');
+        addIssue(id, input, wildcard
+          ? wildcard.issue ?? 'The upstream wildcard needs schema information.'
           : matches.length ? 'The upstream relation projects this name more than once.' : 'The upstream relation has no explicit projection with this name.');
         continue;
       }
       edgeIds.add(edge);
+      dependencies.push({ from: { nodeId: sourceId, index: matches[0] }, to: { nodeId: id, index } });
       visit(sourceId, matches[0]);
     }
     visiting.delete(key);
@@ -121,5 +122,5 @@ export function traceColumn(result: ParseResult, nodeId: string, columnIndex: nu
   }
 
   visit(nodeId, columnIndex);
-  return { name: root.name, expression: root.expression, columnsByNode, edgeIds, sources: [...sources.values()], unresolved: [...unresolved.values()] };
+  return { name: root.name, expression: root.expression, columnsByNode, edgeIds, sources: [...sources.values()], unresolved: [...unresolved.values()], dependencies, sourceDependencies };
 }
