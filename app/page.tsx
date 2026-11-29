@@ -5,28 +5,30 @@ import './landing.css';
 
 export const metadata = pageMetadata(
   '/',
-  'Free SQL Lineage Visualizer for dbt | QLineage',
-  'Turn SQL into an interactive lineage graph. Follow sources, CTEs, dbt models, joins, and columns directly in your browser.',
+  'QLineage | Free SQL Lineage Visualizer',
+  'Visualize table and column lineage from SQL queries and dbt models. Trace sources, CTEs, and joins, or compare two SQL versions in your browser.',
 );
+
+const homepageUrl = new URL('/', siteUrl).href;
 
 const structuredData = {
   '@context': 'https://schema.org',
   '@graph': [
     {
       '@type': 'WebSite',
-      '@id': siteUrl + '/#website',
+      '@id': homepageUrl + '#website',
       name: 'QLineage',
-      url: siteUrl,
+      url: homepageUrl,
     },
     {
       '@type': 'SoftwareApplication',
-      '@id': siteUrl + '/#application',
+      '@id': homepageUrl + '#application',
       name: 'QLineage',
       applicationCategory: 'DeveloperApplication',
       operatingSystem: 'Any',
       description: metadata.description,
       url: new URL('/app', siteUrl).href,
-      isPartOf: { '@id': siteUrl + '/#website' },
+      isPartOf: { '@id': homepageUrl + '#website' },
       offers: {
         '@type': 'Offer',
         price: '0',
@@ -67,8 +69,8 @@ export default function Home() {
       <main id="main-content" tabIndex={-1}>
         <section className="landing-hero landing-wrap" aria-labelledby="hero-title">
           <div className="landing-hero-copy">
-            <h1 id="hero-title">See where your SQL data comes from</h1>
-            <p>Turn a query into an interactive lineage graph. Follow tables, CTEs, and dbt models through joins to the final output.</p>
+            <h1 id="hero-title">Visualize SQL lineage in your browser</h1>
+            <p>Turn SQL queries and dbt models into interactive lineage graphs. Trace tables and columns through CTEs and joins to the final output.</p>
             <div className="landing-hero-actions" id="workspace">
               <Link className="landing-button landing-button-primary" href="/app" prefetch={false}>Open workspace</Link>
               <a href="#example">See the example</a>
@@ -130,7 +132,7 @@ export default function Home() {
             </li>
             <li>
               <h3><Link href="/guide/compare-sql" prefetch={false}>Compare SQL versions</Link></h3>
-              <p>Review what changed in filters, joins, and output expressions before replacing a query.</p>
+              <p>Review changes to filters, joins, and expressions. Follow an upstream change to the output columns it affects.</p>
             </li>
             <li>
               <h3><Link href="/guide/workspace-privacy" prefetch={false}>Keep SQL in your browser</Link></h3>
