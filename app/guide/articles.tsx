@@ -88,7 +88,7 @@ export const articles: Record<GuideTopic, GuideArticle> = {
         content: <>
           <p>With two joined tables, an unqualified <code>amount</code> can have more than one possible owner. Qualify each column with its relation alias so the trace can identify the source.</p>
           <SqlExample title="Qualify columns from both sides of a join" sql={ambiguityExample} />
-          <p>When a projection uses <code>SELECT *</code> or <code>alias.*</code>, its fields depend on the schema. List the columns you need explicitly. For a column coming from a view or generated model, use the definition that supplies the relevant projection.</p>
+          <p>Open <strong>Schema</strong> in the SQL editor and paste or import a JSON object such as <code>{'{"sales.orders":["id","amount","discount"]}'}</code>. Match the source label on the graph and list its columns in order. QLineage uses these lists to expand simple <code>SELECT *</code> and <code>alias.*</code> projections and to resolve unqualified references with a single matching input. The schema stays with the saved query in this browser.</p>
           <p><strong>Partially resolved</strong> means the inspector found some inputs and flags the ones that need more context. <strong>Unresolved</strong> lists the reasoning for the selected expression. For example, per-column tracing across set operations such as UNION ALL requires additional analysis.</p>
         </>,
       },
@@ -216,9 +216,10 @@ export const articles: Record<GuideTopic, GuideArticle> = {
             <li><strong>Filters</strong> shows the change from paid orders to paid or settled orders.</li>
             <li><strong>Relationships</strong> shows the change from LEFT JOIN to INNER JOIN, while the key still matches <code>order_id</code>.</li>
             <li><strong>Output columns</strong> shows how <code>net_revenue</code> now subtracts the refund amount. The output name stays the same.</li>
+            <li><strong>Affected output columns</strong> shows where an upstream expression or input changed for a final column with the same expression. Expand a column to read the dependency path and the before-and-after values.</li>
             <li><strong>Nodes</strong> shows added, removed, or changed lineage nodes when the compared queries change their graph structure or node details.</li>
           </ul>
-          <p>Read the before-and-after snippets to review each change in context. The comparison is based on the submitted SQL structure. Confirm metric equivalence by running both versions against the same test data when the expected result should match.</p>
+          <p>Read the before-and-after snippets to review each change in context. Use <strong>Filters</strong> and <strong>Relationships</strong> to review changes to which rows contribute. Confirm metric equivalence by running both versions against the same test data when the expected result should match.</p>
         </>,
       },
     ],
@@ -253,6 +254,7 @@ export const articles: Record<GuideTopic, GuideArticle> = {
         content: <>
           <ol>
             <li>Start with one complete SELECT statement and choose <strong>Visualize</strong>. If the editor reports invalid SQL, check the first message for missing parentheses, a dangling comma, a duplicate CTE name, or a missing ON or USING clause.</li>
+            <li>If the graph shows <strong>Partial lineage</strong>, expand it to see which query blocks contain dependencies QLineage could not map.</li>
             <li>For a long query, test a smaller SELECT with its FROM clause and add CTEs or joins back one at a time.</li>
             <li>For dynamic SQL, macros, views, stored procedures, or temporary tables, provide the specific SELECT or expanded definition you want to inspect.</li>
             <li>Use <strong>Fit</strong> if the graph has nodes outside the current viewport. Search for a known node name to center it.</li>
@@ -263,7 +265,7 @@ export const articles: Record<GuideTopic, GuideArticle> = {
         id: 'schema-and-types',
         title: 'What does a SELECT * warning mean?',
         content: <>
-          <p>A wildcard expands according to the schema. Replace it with explicit columns when you need a stable projection or a traceable field. The wildcard warning is a review aid. A query can still be visualized when validation passes.</p>
+          <p>A wildcard expands according to the schema. Add the relation’s columns in <strong>Schema</strong> to trace a simple wildcard. Use an explicit column list when the wildcard uses a modifier or the join merges shared fields. A query can still be visualized when validation passes.</p>
           <p>If a column is still unresolved, <Link href="/guide/column-lineage#unresolved-columns">check for ambiguous inputs</Link> and qualify the column with its relation alias.</p>
         </>,
       },
@@ -277,8 +279,8 @@ export const articles: Record<GuideTopic, GuideArticle> = {
         id: 'browser-storage',
         title: 'Where is my SQL saved?',
         content: <>
-          <p>The active workspace is stored in IndexedDB for this site in your browser profile. It saves the current SQL, the last visualized SQL, and graph layout. Your theme preference is stored separately in localStorage.</p>
-          <p>Opening QLineage in the same browser profile can restore the active workspace. Use a backup for a different device or profile, or before clearing site data.</p>
+          <p>Saved queries live in IndexedDB for this site in your browser profile. Each query includes its name, draft SQL, last visualized SQL, graph layout, and optional schema. Your theme preference is stored separately in localStorage.</p>
+          <p>Choose the query name in the SQL editor to switch, create, or rename a query. Wait for <strong>Saved locally</strong> before closing the page, and download a backup to move a query to a different device or profile.</p>
         </>,
       },
       {
@@ -286,8 +288,8 @@ export const articles: Record<GuideTopic, GuideArticle> = {
         title: 'Back up or restore a workspace',
         content: <>
           <ol>
-            <li>Choose <strong>Backup</strong> above the graph to download a JSON snapshot.</li>
-            <li>To restore it, choose <strong>Import file</strong> in the SQL editor and select that JSON file. The backup replaces the active workspace. Save a backup of the current work first if you want to keep both versions.</li>
+            <li>Choose <strong>Backup</strong> above the graph to download the current query’s JSON snapshot, including its schema.</li>
+            <li>To restore it, open the query you want to replace, then choose <strong>Import file</strong> in the SQL editor and select the JSON file. You can also create a blank query before importing to keep both versions.</li>
             <li>For a new query from a file, import a <code>.sql</code> file instead.</li>
           </ol>
           <p>The JSON backup contains the SQL text. Handle it as you would the original query when sending or storing the file.</p>

@@ -5,17 +5,20 @@ import { SqlEditor } from './components/SqlEditor';
 import { SqlComparison } from './components/SqlComparison';
 import { NodeSearch } from './components/NodeSearch';
 import { ColumnInspector } from './components/ColumnInspector';
+import { QueryDialog, SchemaDialog } from './components/WorkspaceTools';
 import { traceColumn } from './lib/column-lineage';
 import { exampleSql } from './lib/example-sql';
 import type { ColumnLineage } from './lib/column-lineage';
 import { frameGraph, traceDependencies } from './lib/graph';
 import type { GraphBounds } from './lib/graph';
+import { applyRelationSchema } from './lib/relation-schema';
+import type { RelationSchema } from './lib/relation-schema';
 import { findSelectStarWarnings } from './lib/sql-lint';
 import { parseSql, validateSql } from './lib/sql-parser';
 import { breakableIdentifier, kindLabel } from './lib/lineage-types';
-import { downloadWorkspaceBackup, loadWorkspace, parseWorkspaceSnapshot, saveWorkspace } from './lib/workspace-storage';
+import { downloadWorkspaceBackup, loadWorkspaceLibrary, manageWorkspaceQuery, parseWorkspaceSnapshot, saveWorkspace } from './lib/workspace-storage';
 import type { FlowEdge, FlowNode, JoinKind, NodeKind, ParseResult } from './lib/lineage-types';
-import type { GraphViewport, WorkspaceLayout } from './lib/workspace-storage';
+import type { GraphViewport, WorkspaceAction, WorkspaceLayout, WorkspaceLibrary, WorkspaceSnapshot } from './lib/workspace-storage';
 
 const defaultZoom = 0.78;
 const normalMinZoom = 0.4;
@@ -40,6 +43,11 @@ function focusWorkspaceControl(id: string) {
 }
 
 type ViewportRequest = { kind: 'fit' } | { kind: 'center'; nodeId: string };
+type WorkspaceDraft = Omit<WorkspaceSnapshot, 'savedAt'>;
+
+function sameDraft(left: WorkspaceDraft | null, right: WorkspaceDraft) {
+  return Boolean(left && left.sql === right.sql && left.parsedSql === right.parsedSql && left.layout === right.layout && left.schema === right.schema);
+}
 
 type CanvasProps = {
   result: ParseResult;
@@ -512,6 +520,12 @@ const Canvas = memo(function Canvas({
         {themeControl}
       </div>
     </div>
+    {result.relationIssues.length > 0 && <details className="lineage-warning">
+      <summary><strong>Partial lineage</strong><span>Some SQL dependencies could not be mapped.</span></summary>
+      <ul>{result.relationIssues.map(({ nodeId, reason }) => (
+        <li key={JSON.stringify([nodeId, reason])}><code>{map.get(nodeId)?.label ?? nodeId}</code> {reason}</li>
+      ))}</ul>
+    </details>}
     <div className="canvas" ref={canvasRef} onWheel={zoomWithWheel} onMouseDown={startDrag} onMouseMove={moveDrag} onMouseUp={endDrag} onMouseLeave={endDrag} onTouchStart={(event) => { const touch = event.touches[0]; if (touch && !(event.target as HTMLElement).closest('.flow-node,button')) { activeFraming.current = null; drag.current = { x: touch.clientX, y: touch.clientY, ox: viewportRef.current.offset.x, oy: viewportRef.current.offset.y, moved: false }; } }} onTouchMove={(event) => { const touch = event.touches[0]; if (touch && drag.current) { if (!drag.current.moved && Math.hypot(touch.clientX - drag.current.x, touch.clientY - drag.current.y) > 3) drag.current.moved = true; scheduleViewport({ ...viewportRef.current, offset: { x: drag.current.ox + touch.clientX - drag.current.x, y: drag.current.oy + touch.clientY - drag.current.y } }); } }} onTouchEnd={endDrag}>
       <div className="canvas-grid" aria-hidden="true" />
       {columnLineage && (
@@ -691,8 +705,24 @@ export default function Workspace() {
   const [resizing, setResizing] = useState<'left' | 'right' | null>(null);
   const [jumpRequest, setJumpRequest] = useState<{ node: FlowNode; requestId: number } | null>(null);
   const [workspaceLayout, setWorkspaceLayout] = useState<WorkspaceLayout | null>(null);
+  const [schema, setSchema] = useState<RelationSchema>({});
   const [workspaceLoaded, setWorkspaceLoaded] = useState(false);
-  const result = useMemo(() => parseSql(parsedSql), [parsedSql]);
+  const [library, setLibrary] = useState<WorkspaceLibrary | null>(null);
+  const [workspaceTool, setWorkspaceTool] = useState<'queries' | 'schema' | null>(null);
+  const [savedDraft, setSavedDraft] = useState<WorkspaceSnapshot | null>(null);
+  const [failedDraft, setFailedDraft] = useState<WorkspaceDraft | null>(null);
+  const saveAttempt = useRef(0);
+  const switchingQuery = useRef(false);
+  const uploadRequest = useRef(0);
+  const lastWorkspaceStamp = useRef(0);
+  const activeId = library?.activeId;
+  const activeName = library?.queries.find((query) => query.id === activeId)?.name;
+  const draft = useMemo<WorkspaceDraft>(() => ({ version: 2, sql, parsedSql, layout: workspaceLayout, schema }), [sql, parsedSql, workspaceLayout, schema]);
+  const needsSave = Boolean(activeId) && !sameDraft(savedDraft, draft);
+  const saveFailed = needsSave && sameDraft(failedDraft, draft);
+  const saveLabel = !workspaceLoaded ? 'Loading queries…' : !activeId ? 'Local storage unavailable' : saveFailed ? 'Autosave failed' : needsSave ? 'Saving…' : 'Saved locally';
+  const baseResult = useMemo(() => parseSql(parsedSql), [parsedSql]);
+  const result = useMemo(() => applyRelationSchema(baseResult, schema), [baseResult, schema]);
   const normalizedQuery = query.trim().toLowerCase();
   const searchResults = useMemo(() => normalizedQuery
     ? result.nodes.filter((node) =>
@@ -701,6 +731,7 @@ export default function Workspace() {
   const matchingIds = useMemo(() => normalizedQuery ? new Set(searchResults.map(({ id }) => id)) : null,
     [normalizedQuery, searchResults]);
   const selectedNode = useMemo(() => result.nodes.find((node) => node.id === selected), [result.nodes, selected]);
+  const selectedRelationIssue = result.relationIssues.find(({ nodeId }) => nodeId === selected);
   const columnLineage = useMemo(() => selectedColumn === null ? null : traceColumn(result, selected, selectedColumn),
     [result, selected, selectedColumn]);
   const clearColumn = useCallback(() => setSelectedColumn(null), []);
@@ -738,39 +769,94 @@ export default function Workspace() {
     });
     return () => window.cancelAnimationFrame(frame);
   }, []);
+  const restoreDraft = useCallback((snapshot: WorkspaceSnapshot) => {
+    uploadRequest.current++;
+    setSql(snapshot.sql);
+    setSqlWarnings(findSelectStarWarnings(snapshot.sql));
+    setParsedSql(snapshot.parsedSql);
+    setSchema(snapshot.schema);
+    setWorkspaceLayout(snapshot.layout);
+    setValidationErrors([]);
+    setViewportRequest(null);
+    setSelectedColumn(null);
+    setJumpRequest(null);
+    setQuery('');
+    setMultiSelected(new Set());
+    setVisualizeCount((count) => count + 1);
+    setSelected(snapshot.parsedSql ? 'FINAL OUTPUT' : '');
+    setShowInspector(Boolean(snapshot.parsedSql));
+  }, []);
+  const markDraftSaved = useCallback((snapshot: WorkspaceSnapshot) => {
+    saveAttempt.current++;
+    lastWorkspaceStamp.current = Math.max(lastWorkspaceStamp.current, snapshot.savedAt);
+    setSavedDraft(snapshot);
+    setFailedDraft(null);
+  }, []);
   useEffect(() => {
     let active = true;
-    void loadWorkspace()
-      .then((snapshot) => {
+    void loadWorkspaceLibrary()
+      .then(({ library, snapshot }) => {
         if (!active) return;
-        if (snapshot) {
-          setSql(snapshot.sql);
-          setSqlWarnings(findSelectStarWarnings(snapshot.sql));
-          setParsedSql(snapshot.parsedSql);
-          setWorkspaceLayout(snapshot.layout);
-          setVisualizeCount((count) => count + 1);
-          if (snapshot.parsedSql) {
-            setSelected('FINAL OUTPUT');
-            setShowInspector(true);
-          }
-          setNotice('Previous workspace restored');
-          setTimeout(() => setNotice(''), 2400);
-        }
+        setLibrary(library);
+        restoreDraft(snapshot);
+        markDraftSaved(snapshot);
         setWorkspaceLoaded(true);
       })
       .catch(() => {
         if (active) setWorkspaceLoaded(true);
       });
     return () => { active = false; };
-  }, []);
-  const saveDraft = useCallback(() => saveWorkspace({
-    version: 1, sql, parsedSql, layout: workspaceLayout, savedAt: Date.now(),
-  }), [parsedSql, sql, workspaceLayout]);
+  }, [restoreDraft, markDraftSaved]);
+  const stampDraft = useCallback((): WorkspaceSnapshot => {
+    lastWorkspaceStamp.current = Math.max(Date.now(), lastWorkspaceStamp.current + 1);
+    return { ...draft, savedAt: lastWorkspaceStamp.current };
+  }, [draft]);
+  const saveDraft = useCallback(async () => {
+    if (!activeId || !needsSave || switchingQuery.current) return;
+    const request = ++saveAttempt.current;
+    const snapshot = stampDraft();
+    try {
+      const saved = await saveWorkspace(activeId, snapshot);
+      if (request === saveAttempt.current) {
+        if (saved) setSavedDraft(snapshot);
+        setFailedDraft(saved ? null : snapshot);
+      }
+    } catch {
+      if (request === saveAttempt.current) setFailedDraft(snapshot);
+    }
+  }, [activeId, needsSave, stampDraft]);
   useEffect(() => {
-    if (!workspaceLoaded) return;
-    const timer = window.setTimeout(() => { void saveDraft().catch(() => {}); }, 450);
-    return () => window.clearTimeout(timer);
-  }, [saveDraft, workspaceLoaded]);
+    if (!needsSave) return;
+    const timer = window.setTimeout(() => { void saveDraft(); }, 450);
+    const flush = () => {
+      if (document.visibilityState !== 'hidden') return;
+      window.clearTimeout(timer);
+      void saveDraft();
+    };
+    document.addEventListener('visibilitychange', flush);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener('visibilitychange', flush);
+    };
+  }, [saveDraft, needsSave]);
+  async function changeQuery(action: WorkspaceAction) {
+    if (!activeId || switchingQuery.current) return;
+    switchingQuery.current = true;
+    uploadRequest.current++;
+    try {
+      const { library, snapshot } = await manageWorkspaceQuery(activeId, needsSave ? stampDraft() : null, action);
+      setLibrary(library);
+      const keepView = action.type === 'rename' && (sameDraft(snapshot, draft) || (!needsSave && snapshot.savedAt === savedDraft?.savedAt));
+      if (!keepView) restoreDraft(snapshot);
+      markDraftSaved(keepView ? { ...draft, savedAt: snapshot.savedAt } : snapshot);
+      setWorkspaceTool(null);
+    } catch (error) {
+      if (needsSave) setFailedDraft(draft);
+      throw error;
+    } finally {
+      switchingQuery.current = false;
+    }
+  }
   useEffect(() => {
     const compactLayout = window.matchMedia('(max-width: 860px)');
     const tabletLayout = window.matchMedia('(max-width: 1024px)');
@@ -841,16 +927,54 @@ export default function Workspace() {
     ? () => visualizeSql(exampleSql, true)
     : undefined;
   useEffect(() => {
-  const handleShortcut = (event: KeyboardEvent) => {
-    if (showComparison || event.isComposing || (!event.metaKey && !event.ctrlKey) || event.key !== 'Enter') return;
-    event.preventDefault();
-    event.stopPropagation();
-    visualize();
-  };
+    const handleShortcut = (event: KeyboardEvent) => {
+      if (!workspaceLoaded || workspaceTool || showComparison || event.isComposing || (!event.metaKey && !event.ctrlKey) || event.key !== 'Enter') return;
+      event.preventDefault();
+      event.stopPropagation();
+      visualize();
+    };
     window.addEventListener('keydown', handleShortcut, true);
     return () => window.removeEventListener('keydown', handleShortcut, true);
-  }, [showComparison, visualize]);
-  const upload = async (event: ChangeEvent<HTMLInputElement>) => { const file = event.target.files?.[0]; if (!file) return; const text = await file.text(); if (file.name.toLowerCase().endsWith('.json')) { const snapshot = parseWorkspaceSnapshot(text); if (!snapshot) { setNotice(`${file.name}: invalid workspace backup`); setTimeout(() => setNotice(''), 2400); return; } setSql(snapshot.sql); setSqlWarnings(findSelectStarWarnings(snapshot.sql)); setParsedSql(snapshot.parsedSql); setViewportRequest(null); setSelectedColumn(null); setQuery(''); setMultiSelected(new Set()); setWorkspaceLayout(snapshot.layout); setVisualizeCount((count) => count + 1); setSelected(snapshot.parsedSql ? 'FINAL OUTPUT' : ''); setShowInspector(Boolean(snapshot.parsedSql)); setNotice(`${file.name} restored`); setTimeout(() => setNotice(''), 2400); event.target.value = ''; return; } setSql(text); setSqlWarnings(findSelectStarWarnings(text)); const errors = validateSql(text); setValidationErrors(errors); if (!errors.length) { setViewportRequest(null); setSelectedColumn(null); setQuery(''); setMultiSelected(new Set()); setWorkspaceLayout(null); setParsedSql(text); setVisualizeCount((c) => c + 1); setSelected('FINAL OUTPUT'); setShowInspector(true); } setNotice(errors.length ? `${file.name}: SQL needs attention` : `${file.name} loaded`); setTimeout(() => setNotice(''), 2400); event.target.value = ''; };
+  }, [showComparison, visualize, workspaceLoaded, workspaceTool]);
+  const upload = async (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.currentTarget.files?.[0];
+    event.currentTarget.value = '';
+    if (!file) return;
+    const request = ++uploadRequest.current;
+    let message: string;
+    try {
+      const text = await file.text();
+      if (uploadRequest.current !== request) return;
+      if (file.name.toLowerCase().endsWith('.json')) {
+        const snapshot = parseWorkspaceSnapshot(text);
+        if (snapshot) restoreDraft(snapshot);
+        message = snapshot ? `${file.name} restored` : `${file.name}: invalid workspace backup`;
+      } else {
+        setSql(text);
+        setSqlWarnings(findSelectStarWarnings(text));
+        const errors = validateSql(text);
+        setValidationErrors(errors);
+        if (!errors.length) {
+          setViewportRequest(null);
+          setSelectedColumn(null);
+          setJumpRequest(null);
+          setQuery('');
+          setMultiSelected(new Set());
+          setWorkspaceLayout(null);
+          setParsedSql(text);
+          setVisualizeCount((count) => count + 1);
+          setSelected('FINAL OUTPUT');
+          setShowInspector(true);
+        }
+        message = errors.length ? `${file.name}: SQL needs attention` : `${file.name} loaded`;
+      }
+    } catch {
+      if (uploadRequest.current !== request) return;
+      message = `${file.name} could not be read`;
+    }
+    setNotice(message);
+    setTimeout(() => setNotice(''), 2400);
+  };
   const resizeSidebar = (event: ReactMouseEvent<HTMLDivElement>) => { if (!resizing) return; if (resizing === 'left') setLeftWidth(Math.max(260, Math.min(620, event.clientX))); else setRightWidth(Math.max(260, Math.min(520, window.innerWidth - event.clientX))); };
   const jumpToSql = (node: FlowNode) => {
     setJumpRequest((request) => ({ node, requestId: (request?.requestId || 0) + 1 }));
@@ -886,7 +1010,17 @@ export default function Workspace() {
     <a className="skip-link" href="#lineage-graph">Skip to the lineage graph</a>
     <main id="workspace" tabIndex={-1} className={`workspace ${showEditor ? '' : 'editor-hidden'} ${showInspector ? '' : 'inspector-hidden'} ${resizing ? 'is-resizing' : ''}`} style={{ gridTemplateColumns: `${showEditor ? leftWidth : 0}px minmax(0, 1fr) ${showInspector ? rightWidth : 0}px` }} onMouseMove={resizeSidebar} onMouseUp={() => setResizing(null)} onMouseLeave={() => setResizing(null)}>
       <h1 className="sr-only">QLineage SQL Lineage Visualizer</h1>
-      <SqlEditor value={sql} darkMode={darkMode} validationErrors={validationErrors} sqlWarnings={sqlWarnings} onChange={(value) => { setSql(value); setSqlWarnings(findSelectStarWarnings(value)); if (validationErrors.length) setValidationErrors([]); }} onUpload={upload} onVisualize={visualize} onCompare={() => setShowComparison(true)} onHide={() => {
+      <SqlEditor key={activeId ?? 'scratch'} value={sql} darkMode={darkMode} ready={workspaceLoaded}
+        workspaceTools={<div className="saved-query-tools">
+          <button type="button" className="history-button current-query-button" title={activeName} aria-label={activeName ? `Saved queries, current query ${activeName}` : 'Saved queries'} aria-haspopup="dialog" disabled={!library}
+            onClick={() => setWorkspaceTool('queries')}>{activeName ?? 'Saved queries'}<span aria-hidden="true">⌄</span></button>
+          <button type="button" className="history-button" aria-haspopup="dialog" title="Provide source columns for lineage" disabled={!workspaceLoaded} onClick={() => setWorkspaceTool('schema')}>Schema</button>
+          <div className={`query-save-status ${saveFailed || (workspaceLoaded && !activeId) ? 'query-save-error' : ''}`}>
+            <span role="status">{saveLabel}</span>
+            {saveFailed && <button type="button" className="retry-save" onClick={() => void saveDraft()}>Retry</button>}
+          </div>
+        </div>}
+        validationErrors={validationErrors} sqlWarnings={sqlWarnings} onChange={(value) => { setSql(value); setSqlWarnings(findSelectStarWarnings(value)); if (validationErrors.length) setValidationErrors([]); }} onUpload={upload} onVisualize={visualize} onCompare={() => setShowComparison(true)} onHide={() => {
         setShowEditor(false);
         focusWorkspaceControl('open-editor');
       }} jumpTo={jumpRequest} />
@@ -909,7 +1043,7 @@ export default function Workspace() {
         onClearColumn={clearColumn}
         onLayoutChange={updateWorkspaceLayout}
         onExportWorkspace={() => {
-          downloadWorkspaceBackup({ version: 1, sql, parsedSql, layout: workspaceLayout, savedAt: Date.now() });
+          downloadWorkspaceBackup({ ...draft, savedAt: Date.now() });
           setNotice('Workspace backup downloaded');
           setTimeout(() => setNotice(''), 2400);
         }}
@@ -926,7 +1060,9 @@ export default function Workspace() {
         {selectedNode ? (
           <>
             <div className="inspector-head"><div><span className={`type-chip ${selectedNode.isRecursive ? 'recursive' : selectedNode.kind}`}>{selectedNode.isRecursive ? '↻ RECURSIVE CTE' : kindLabel[selectedNode.kind]}</span><h2 id="inspector-heading" tabIndex={-1}>{breakableIdentifier(selectedNode.label)}</h2></div><div className="inspector-actions"><button className="inspector-jump-button" onClick={() => jumpToSql(selectedNode)} title="Jump to this node in the SQL editor">SQL</button><button className="sidebar-icon-button" onClick={hideInspector} aria-label="Hide inspector" title="Hide inspector"><span aria-hidden="true">⇥</span></button></div></div>
-            <div className={`health-card ${selectedNode.isRecursive ? 'health-recursive' : ''}`}><span className="health-icon">{selectedNode.isRecursive ? '↻' : '✓'}</span><div><strong>{selectedNode.isRecursive ? 'Recursive CTE detected' : 'Parsed successfully'}</strong><small>{selectedNode.isRecursive ? 'This CTE references itself via UNION ALL' : 'No circular dependencies found'}</small></div></div><ColumnInspector node={selectedNode} selectedIndex={selectedColumn} lineage={columnLineage} onSelect={selectColumn} onViewGraph={() => { setShowInspector(false); setViewportRequest({ kind: 'fit' }); }} />
+            {selectedRelationIssue ? <div className="health-card health-recursive"><span className="health-icon" aria-hidden="true">!</span><div><strong>Partial lineage</strong><small>{selectedRelationIssue.reason}</small></div></div>
+              : <div className={`health-card ${selectedNode.isRecursive ? 'health-recursive' : ''}`}><span className="health-icon">{selectedNode.isRecursive ? '↻' : '✓'}</span><div><strong>{selectedNode.isRecursive ? 'Recursive CTE detected' : 'Parsed successfully'}</strong><small>{selectedNode.isRecursive ? 'This CTE references itself via UNION ALL' : 'No circular dependencies found'}</small></div></div>}
+            <ColumnInspector node={selectedNode} selectedIndex={selectedColumn} lineage={columnLineage} onSelect={selectColumn} onViewGraph={() => { setShowInspector(false); setViewportRequest({ kind: 'fit' }); }} />
             <section className="inspect-section"><div className="section-title"><h3>OVERVIEW</h3></div><dl><div><dt>Type</dt><dd className={selectedNode.isRecursive ? 'recursive-type-value' : ''}>{selectedNode.isRecursive ? 'Recursive CTE' : kindLabel[selectedNode.kind]}</dd></div><div><dt>Columns</dt><dd>{selectedNode.columns || '—'}</dd></div><div><dt>Upstream</dt><dd>{incoming.filter(e => e.kind !== 'recursive').length}</dd></div><div><dt>Downstream</dt><dd>{outgoing.length}</dd></div>{selectedNode.isRecursive && <div><dt>Pattern</dt><dd className="recursive-type-value">Anchor + Recursive</dd></div>}</dl></section>
             <UpstreamDependencies edges={incoming} nodes={result.nodes} onSelect={(id) => { handleSelectNode(id); setMultiSelected(new Set([id])); }} />
             {incoming.some((edge) => edge.condition) && <section className="inspect-section join-section"><div className="section-title"><h3>JOIN CONDITIONS</h3><span>{incoming.filter((edge) => edge.condition).length}</span></div>{incoming.filter((edge) => edge.condition).slice(0, 3).map((edge) => <div className="join-code" key={edge.id}><span>{edge.kind} join</span>{edge.joinColumns?.length ? <div className="join-columns">{edge.joinColumns.map((column) => <b key={column}>⋈ {column}</b>)}</div> : null}<code>{edge.condition}</code></div>)}</section>}
@@ -959,7 +1095,9 @@ export default function Workspace() {
         <footer className="inspector-footer"><span><i />{result.cteCount} CTEs</span>{result.recursiveCount > 0 && <span><i className="recursive" />{result.recursiveCount} recursive</span>}<span><i />{result.joinCount} joins</span><span><i />{result.nodes.filter((n) => n.kind === 'source' || n.kind === 'model').length} sources</span></footer>
       </aside>}
     </main>
-    {showComparison && <SqlComparison currentSql={sql} onClose={() => setShowComparison(false)} />}
+    {showComparison && <SqlComparison currentSql={sql} schema={schema} onClose={() => setShowComparison(false)} />}
+    {workspaceTool === 'queries' && library && <QueryDialog library={library} onAction={changeQuery} onClose={() => setWorkspaceTool(null)} />}
+    {workspaceTool === 'schema' && <SchemaDialog schema={schema} onSave={(next) => { setSchema(next); setSelectedColumn(null); setWorkspaceTool(null); }} onClose={() => setWorkspaceTool(null)} />}
     <div role="status" aria-atomic="true">
       {notice && <div className="toast">{notice}</div>}
     </div>

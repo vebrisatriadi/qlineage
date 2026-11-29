@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { traceColumn } from '../app/lib/column-lineage.ts';
+import { applyRelationSchema, parseRelationSchema } from '../app/lib/relation-schema.ts';
 import { parseSql } from '../app/lib/sql-parser.ts';
 
 const outputId = 'FINAL OUTPUT';
@@ -53,12 +54,14 @@ test('keeps confirmed sources and reports ambiguous unqualified inputs', () => {
   assert.equal(trace.columnsByNode.has('customers'), false);
 });
 
-test('reports wildcard projections and paths that depend on an upstream wildcard', () => {
-  const result = parseSql('WITH raw AS (SELECT o.* EXCEPT (email) FROM orders o) SELECT r.id FROM raw r');
-  for (const nodeId of ['raw', outputId]) {
-    const trace = traceColumn(result, nodeId, 0);
-    assert.deepEqual(trace.sources, []);
-    assert.match(trace.unresolved[0].reason, /schema information/);
+test('reports wildcards and their limitations through upstream projections', () => {
+  for (const [wildcard, issue] of [['o.*', /schema information/], ['o.* EXCEPT (email)', /explicit column list/]]) {
+    const result = parseSql(`WITH raw AS (SELECT ${wildcard} FROM orders o) SELECT r.id FROM raw r`);
+    for (const nodeId of ['raw', outputId]) {
+      const trace = traceColumn(result, nodeId, 0);
+      assert.deepEqual(trace.sources, []);
+      assert.match(trace.unresolved[0].reason, issue);
+    }
   }
 });
 
@@ -101,12 +104,58 @@ test('distinguishes a dbt model from a CTE with the same name', () => {
   assert.equal(trace.columnsByNode.size, 3);
 });
 
-test('does not guess when FROM omits a recognized relation or the query uses set operations', () => {
+test('keeps ambiguous comma-join fields and set operation inputs unresolved', () => {
   const commaJoin = traceColumn(parseSql('SELECT id FROM orders, refunds'), outputId, 0);
   assert.deepEqual(commaJoin.sources, []);
-  assert.match(commaJoin.unresolved[0].reason, /relation.*could not identify/);
+  assert.match(commaJoin.unresolved[0].reason, /more than one relation/);
+
+  const unknownRelation = traceColumn(parseSql('SELECT id FROM orders, UNNEST(orders.tags) tag'), outputId, 0);
+  assert.deepEqual(unknownRelation.sources, []);
+  assert.match(unknownRelation.unresolved[0].reason, /relation.*could not identify/);
 
   const union = traceColumn(parseSql('SELECT id FROM orders UNION ALL SELECT id FROM refunds'), outputId, 0);
   assert.deepEqual(union.sources, []);
   assert.match(union.unresolved[0].reason, /set operations/i);
+});
+
+test('expands qualified and unqualified wildcards in schema order through CTEs', () => {
+  const sql = `WITH recent (order_id, ordered_on, customer_id) AS (SELECT o.* FROM sales.orders o)
+    SELECT recent.*, u.email FROM recent JOIN users u ON recent.customer_id = u.id`;
+  const schema = { 'sales.orders': ['id', 'ordered_at', 'user_id'], users: ['id', 'email'] };
+  const result = applyRelationSchema(parseSql(sql), schema);
+  assert.deepEqual(result.nodes.find(({ id }) => id === outputId).fields.map(({ name }) => name), ['order_id', 'ordered_on', 'customer_id', 'email']);
+  assert.deepEqual(traceColumn(result, outputId, 1).sources, [{ relation: 'sales.orders', column: 'ordered_at' }]);
+  assert.deepEqual(traceColumn(result, outputId, 3).sources, [{ relation: 'users', column: 'email' }]);
+  const simple = applyRelationSchema(parseSql('SELECT * FROM users'), schema);
+  assert.deepEqual(simple.projections.get(outputId).columns.map(({ name }) => name), ['id', 'email']);
+});
+
+test('uses known source schemas to disambiguate unqualified columns conservatively', () => {
+  const sql = 'SELECT email, u.missing FROM orders o JOIN users u ON o.user_id = u.id';
+  const result = applyRelationSchema(parseSql(sql), { orders: ['user_id'], users: ['id', 'email'] });
+  assert.deepEqual(traceColumn(result, outputId, 0).sources, [{ relation: 'users', column: 'email' }]);
+  assert.match(traceColumn(result, outputId, 1).unresolved[0].reason, /missing from the provided schema/);
+  const partial = applyRelationSchema(parseSql(sql), { users: ['id', 'email'] });
+  assert.match(traceColumn(partial, outputId, 0).unresolved[0].reason, /more than one relation/);
+});
+
+test('keeps unknown, merged join, and modified wildcards unresolved', () => {
+  const schema = { orders: ['id', 'email'], refunds: ['id', 'amount'] };
+  for (const query of [
+    'SELECT * FROM orders, other', 'SELECT * FROM orders JOIN refunds USING (id)',
+    'SELECT * EXCEPT (email) FROM orders',
+  ]) {
+    const result = applyRelationSchema(parseSql(query), schema);
+    assert.equal(traceColumn(result, outputId, 0).name, '*');
+    assert.ok(traceColumn(result, outputId, 0).unresolved.length);
+  }
+  const qualified = applyRelationSchema(parseSql('SELECT orders.* FROM orders JOIN refunds USING (id)'), schema);
+  assert.deepEqual(traceColumn(qualified, outputId, 1).sources, [{ relation: 'orders', column: 'email' }]);
+});
+
+test('validates the local schema JSON format', () => {
+  assert.deepEqual(parseRelationSchema('{"sales.orders":["id","Amount Paid"]}'), { 'sales.orders': ['id', 'Amount Paid'] });
+  for (const invalid of ['broken', '[]', '{"orders":"id"}', '{"orders":["id","id"]}', '{"orders":[123]}']) {
+    assert.equal(parseRelationSchema(invalid), null);
+  }
 });

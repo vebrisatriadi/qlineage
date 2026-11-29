@@ -127,3 +127,42 @@ test('recognizes dbt ref and source with their original node types', () => {
   ]);
   assert.equal(result.edges[1].condition, 'o.id = p.order_id');
 });
+
+test('distinguishes FROM inside expressions from each comma-separated relation', () => {
+  const result = parseValidSql(`
+    SELECT EXTRACT(YEAR FROM o.ordered_at), trim('a' FROM o.note), c.email, p.id
+    FROM orders o,customers c,(SELECT id FROM payments) p
+    WHERE o.id IS DISTINCT FROM c.id
+    ORDER BY o.id, c.id
+  `);
+  assert.deepEqual(edgeList(result), [
+    ['payments', '__subquery_0', 'from'],
+    ['orders', 'FINAL OUTPUT', 'from'],
+    ['customers', 'FINAL OUTPUT', 'from'],
+    ['__subquery_0', 'FINAL OUTPUT', 'from'],
+  ]);
+  assert.deepEqual(result.relationIssues, []);
+});
+
+test('preserves real dependencies and reports unmapped FROM and JOIN relations', () => {
+  const result = parseValidSql(`
+    WITH expanded AS (SELECT a.id FROM orders a, UNNEST(a.items) item)
+    SELECT id FROM expanded CROSS JOIN TABLE (GENERATOR(ROWCOUNT => 5))
+  `);
+  assert.deepEqual(edgeList(result), [['orders', 'expanded', 'from'], ['expanded', 'FINAL OUTPUT', 'from']]);
+  assert.deepEqual(result.relationIssues.map(({ nodeId }) => nodeId), ['expanded', 'FINAL OUTPUT']);
+  assert.match(result.relationIssues[0].reason, /UNNEST/);
+  assert.match(result.relationIssues[1].reason, /TABLE/);
+});
+
+test('ends a JOIN predicate at a FROM-list comma and keeps scalar subquery dependencies', () => {
+  const result = parseValidSql(`
+    SELECT (SELECT max(id) FROM archive) AS last_id
+    FROM orders o JOIN payments p ON coalesce(o.id, 0) = p.order_id, customers c
+  `);
+  assert.deepEqual(edgeList(result), [
+    ['archive', 'FINAL OUTPUT', 'from'], ['orders', 'FINAL OUTPUT', 'from'],
+    ['payments', 'FINAL OUTPUT', 'inner'], ['customers', 'FINAL OUTPUT', 'from'],
+  ]);
+  assert.equal(result.edges[2].condition, 'coalesce(o.id, 0) = p.order_id');
+});

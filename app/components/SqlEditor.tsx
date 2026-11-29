@@ -1,7 +1,7 @@
 'use client';
 
 import { useEffect, useMemo, useRef } from 'react';
-import type { ChangeEvent } from 'react';
+import type { ChangeEvent, ReactNode } from 'react';
 import CodeMirror from '@uiw/react-codemirror';
 import { sql as sqlLanguage } from '@codemirror/lang-sql';
 import { foldService, HighlightStyle, syntaxHighlighting } from '@codemirror/language';
@@ -12,6 +12,8 @@ import type { FlowNode } from '../lib/lineage-types';
 type SqlEditorProps = {
   value: string;
   darkMode: boolean;
+  ready: boolean;
+  workspaceTools: ReactNode;
   validationErrors: string[];
   sqlWarnings: string[];
   onChange: (value: string) => void;
@@ -143,7 +145,7 @@ function findNodeRange(sql: string, node: Pick<FlowNode, 'kind' | 'label' | 'sql
   return { from: definition.index, to: close > open ? close + 1 : definition.index + definition[0].length };
 }
 
-export function SqlEditor({ value, darkMode, validationErrors, sqlWarnings, onChange, onUpload, onVisualize, onCompare, onHide, jumpTo }: SqlEditorProps) {
+export function SqlEditor({ value, darkMode, ready, workspaceTools, validationErrors, sqlWarnings, onChange, onUpload, onVisualize, onCompare, onHide, jumpTo }: SqlEditorProps) {
   const editorView = useRef<EditorView | null>(null);
   const isInvalid = validationErrors.length > 0;
   const editorExtensions = useMemo(() => [
@@ -170,10 +172,11 @@ export function SqlEditor({ value, darkMode, validationErrors, sqlWarnings, onCh
     return () => window.cancelAnimationFrame(frame);
   }, [jumpTo]);
   return <aside className="editor-panel" aria-labelledby="sql-editor-heading">
-    <div className="panel-head"><h2 id="sql-editor-heading" tabIndex={-1}>SQL editor</h2><div className="editor-head-actions"><button className="compare-button" onClick={onCompare}>Compare</button><button className="sidebar-icon-button" onClick={onHide} aria-label="Hide SQL editor" title="Hide SQL editor"><span aria-hidden="true">⇤</span></button></div></div>
-    <div className="code-wrap"><CodeMirror value={value} width="100%" height="100%" extensions={editorExtensions} basicSetup={{ lineNumbers: true, highlightActiveLine: true, bracketMatching: true, closeBrackets: true, autocompletion: true, foldGutter: true }} onCreateEditor={(view) => { editorView.current = view; }} onChange={onChange} /></div>
+    <div className="panel-head"><h2 id="sql-editor-heading" tabIndex={-1}>SQL editor</h2><div className="editor-head-actions"><button className="compare-button" onClick={onCompare} disabled={!ready}>Compare</button><button className="sidebar-icon-button" onClick={onHide} aria-label="Hide SQL editor" title="Hide SQL editor"><span aria-hidden="true">⇤</span></button></div></div>
+    {workspaceTools}
+    <div className="code-wrap"><CodeMirror value={value} editable={ready} readOnly={!ready} width="100%" height="100%" extensions={editorExtensions} basicSetup={{ lineNumbers: true, highlightActiveLine: true, bracketMatching: true, closeBrackets: true, autocompletion: true, foldGutter: true }} onCreateEditor={(view) => { editorView.current = view; }} onChange={onChange} /></div>
     {isInvalid && <div className="validation-errors" id="sql-editor-errors" role="alert"><strong>Invalid SQL</strong>{validationErrors.map((error) => <p key={error}>• {error}</p>)}</div>}
     {sqlWarnings.length > 0 && <div className="sql-warnings" role="status"><strong>Review wildcard selection</strong>{sqlWarnings.map((warning) => <p key={warning}>• {warning}</p>)}</div>}
-    <div className="editor-footer"><label className="upload-button">Import file<input type="file" accept=".sql,.json,application/json" onChange={onUpload} /></label><button className={`run-button ${validationErrors.length ? 'has-errors' : ''}`} onClick={onVisualize} title="Visualize (Cmd/Ctrl + Enter)" aria-keyshortcuts="Meta+Enter Control+Enter">Visualize</button></div>
+    <div className="editor-footer"><label className="upload-button">Import file<input type="file" accept=".sql,.json,application/json" onChange={onUpload} disabled={!ready} /></label><button className={`run-button ${validationErrors.length ? 'has-errors' : ''}`} onClick={onVisualize} disabled={!ready} title="Visualize (Cmd/Ctrl + Enter)" aria-keyshortcuts="Meta+Enter Control+Enter">Visualize</button></div>
   </aside>;
 }

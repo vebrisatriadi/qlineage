@@ -14,7 +14,7 @@ test('ignores comments, unquoted casing, and whitespace around SQL tokens', () =
     "SELECT a.id FROM orders a LEFT JOIN refunds b ON a.id=b.id WHERE a.status='OPEN'",
     "select A.ID from ORDERS A /* join note */ left join REFUNDS B on A.ID = B.ID where A.STATUS = 'OPEN';",
   );
-  assert.deepEqual(result, { nodes: [], relationships: [], filters: [], outputColumns: [] });
+  assert.deepEqual(result, { nodes: [], relationships: [], filters: [], outputColumns: [], affectedOutputs: [] });
 });
 
 test('preserves case, repeated spaces, and escaped quotes inside filter literals', () => {
@@ -94,4 +94,34 @@ test('validates both sides independently and withholds the comparison until both
   assert.match(withEmpty.baselineErrors[0], /cannot be empty/);
   assert.deepEqual(withEmpty.nextErrors, []);
   assert.equal(withEmpty.comparison, null);
+});
+
+test('reports the upstream expression and path for only the output column it feeds', () => {
+  const baseline = `WITH metric AS (SELECT id, amount * 2 AS revenue FROM orders),
+    rollup AS (SELECT id, revenue FROM metric) SELECT id, revenue FROM rollup`;
+  const result = compare(baseline, baseline.replace('* 2', '* 3'));
+  assert.deepEqual(result.outputColumns, []);
+  assert.deepEqual(result.affectedOutputs.map(({ label }) => label), ['revenue']);
+  assert.deepEqual(result.affectedOutputs[0].changes.map(({ path, before, after }) => ({ path, before, after })), [{
+    path: ['metric.revenue', 'rollup.revenue', 'FINAL OUTPUT.revenue'], before: 'amount * 2', after: 'amount * 3',
+  }]);
+});
+
+test('reports changes in resolved source bindings even if the projection stays the same', () => {
+  const baseline = 'WITH metrics AS (SELECT id FROM "Orders") SELECT id FROM metrics';
+  const { affectedOutputs } = compare(baseline, baseline.replace('"Orders"', '"orders"'));
+  const [{ path, before, after }] = affectedOutputs[0].changes;
+  assert.deepEqual(path, ['metrics.id', 'FINAL OUTPUT.id']);
+  assert.equal(before, 'Orders.id');
+  assert.equal(after, 'orders.id');
+});
+
+test('reports a changed projected input when the final expression stays the same', () => {
+  const baseline = 'WITH old_orders AS (SELECT id FROM archive) SELECT id FROM old_orders';
+  const revision = 'WITH active_orders AS (SELECT id FROM orders) SELECT id FROM active_orders';
+  const { affectedOutputs } = compare(baseline, revision);
+  const [{ path, before, after }] = affectedOutputs[0].changes;
+  assert.deepEqual(path, ['FINAL OUTPUT.id']);
+  assert.equal(before, 'old_orders.id');
+  assert.equal(after, 'active_orders.id');
 });

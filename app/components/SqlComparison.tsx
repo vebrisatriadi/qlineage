@@ -2,10 +2,12 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { compareSqlVersions } from '../lib/lineage-comparison';
-import type { ChangeType, LineageChange } from '../lib/lineage-comparison';
+import type { AffectedOutput, ChangeType, LineageChange } from '../lib/lineage-comparison';
+import type { RelationSchema } from '../lib/relation-schema';
 
 type SqlComparisonProps = {
   currentSql: string;
+  schema: RelationSchema;
   onClose: () => void;
 };
 
@@ -60,7 +62,31 @@ function ValidationErrors({ id, errors }: { id: string; errors: string[] }) {
   );
 }
 
-export function SqlComparison({ currentSql, onClose }: SqlComparisonProps) {
+function OutputImpacts({ impacts }: { impacts: AffectedOutput[] }) {
+  if (!impacts.length) return null;
+  return <section className="comparison-section comparison-impacts">
+    <h3>Affected output columns <span>{impacts.length}</span></h3>
+    <p>Upstream expressions or column dependencies changed for these outputs.</p>
+    <div className="comparison-list">
+      {impacts.map(({ id, label, changes }) => <details key={id} open={impacts.length === 1}>
+        <summary><strong>{label}</strong></summary>
+        <ul className="comparison-list">
+          {changes.map((change) => <li key={change.id}>
+            <div className="comparison-path" role="group" aria-label="Dependency path">
+              {change.path.map((step, index) => <span key={index}>{index > 0 && <i aria-hidden="true">→</i>}<code>{step}</code></span>)}
+            </div>
+            <div className="comparison-snippets">
+              <div><span>Before</span><pre><code>{change.before || '—'}</code></pre></div>
+              <div><span>After</span><pre><code>{change.after || '—'}</code></pre></div>
+            </div>
+          </li>)}
+        </ul>
+      </details>)}
+    </div>
+  </section>;
+}
+
+export function SqlComparison({ currentSql, schema, onClose }: SqlComparisonProps) {
   const dialog = useRef<HTMLDialogElement>(null);
   const baselineEditor = useRef<HTMLTextAreaElement>(null);
   const nextEditor = useRef<HTMLTextAreaElement>(null);
@@ -77,7 +103,7 @@ export function SqlComparison({ currentSql, onClose }: SqlComparisonProps) {
   }, []);
 
   function runComparison() {
-    const result = compareSqlVersions(baselineSql, nextSql);
+    const result = compareSqlVersions(baselineSql, nextSql, schema);
     setAttempt(result);
     if (result.baselineErrors.length) baselineEditor.current?.focus();
     else if (result.nextErrors.length) nextEditor.current?.focus();
@@ -86,7 +112,8 @@ export function SqlComparison({ currentSql, onClose }: SqlComparisonProps) {
   const baselineErrors = attempt?.baselineErrors ?? [];
   const nextErrors = attempt?.nextErrors ?? [];
   const comparison = attempt?.comparison;
-  const totalChanges = comparison ? Object.values(comparison).reduce((total, changes) => total + changes.length, 0) : 0;
+  const totalChanges = comparison ? comparison.nodes.length + comparison.relationships.length + comparison.filters.length + comparison.outputColumns.length : 0;
+  const impactCount = comparison?.affectedOutputs.length ?? 0;
 
   return (
     <dialog
@@ -147,15 +174,17 @@ export function SqlComparison({ currentSql, onClose }: SqlComparisonProps) {
         <div role="status" aria-atomic="true">
           {comparison && (
             <p className="comparison-summary">
-              {totalChanges ? totalChanges + (totalChanges === 1 ? ' change found' : ' changes found') : 'No lineage changes found.'}
+              {totalChanges ? totalChanges + (totalChanges === 1 ? ' change found' : ' changes found') : !impactCount && 'No lineage changes found.'}
+              {impactCount > 0 && <span>{totalChanges > 0 && ' · '}{impactCount} affected output {impactCount === 1 ? 'column' : 'columns'}</span>}
             </p>
           )}
         </div>
-        {comparison && totalChanges > 0 && (
+        {comparison && (totalChanges > 0 || impactCount > 0) && (
           <div className="comparison-results">
             <ChangeList title="Filters" changes={comparison.filters} />
             <ChangeList title="Relationships" changes={comparison.relationships} />
             <ChangeList title="Output columns" changes={comparison.outputColumns} />
+            <OutputImpacts impacts={comparison.affectedOutputs} />
             <ChangeList title="Nodes" changes={comparison.nodes} />
           </div>
         )}
