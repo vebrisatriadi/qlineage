@@ -82,7 +82,6 @@ It is a structural analyzer rather than a database compiler. Generated SQL, macr
 | `npm test` | Run SQL parser regression tests. |
 | `npm run build` | Build the production Vinext bundle. |
 | `npm run start` | Serve the production bundle after building. |
-| `npm run deploy` | Build and deploy with Wrangler using `dist/server/wrangler.json`. |
 
 ## Architecture
 
@@ -116,7 +115,7 @@ The parser and visualizer run on the client. Each saved query has a name, draft 
 | [`app/lib/sql-lint.ts`](app/lib/sql-lint.ts) | Non-blocking SQL quality warnings. |
 | [`app/lib/workspace-storage.ts`](app/lib/workspace-storage.ts) | IndexedDB persistence and JSON backup validation. |
 | [`app/app/workspace.css`](app/app/workspace.css) | Workspace layout, theming, graph, and responsive styles. |
-| [`.github/workflows/ci.yml`](.github/workflows/ci.yml) | Node 24 CI checks for linting, parser tests, and production builds. |
+| [`.github/workflows/ci.yml`](.github/workflows/ci.yml) | Node 24 validation and Cloudflare production deployment. |
 
 ## Development guidelines
 
@@ -126,9 +125,20 @@ The parser and visualizer run on the client. Each saved query has a name, draft 
 - Run `npm run lint`, `npm test`, and `npm run build` before opening a pull request.
 - Preserve the privacy model: a new feature must not upload submitted SQL by default.
 
-## CI
+## CI/CD
 
 Every pull request and push to `main` or a `codex/*` branch runs `npm ci`, `npm run lint`, `npm test`, and `npm run build` on the Node version pinned in `.nvmrc`.
+
+When a pull request is merged into `main`, the workflow deploys the validated build to the existing `qlineage` Cloudflare Worker at `https://qlineage.app`. The deploy job serializes production releases and checks that the build is still the tip of `main` before promoting the new Worker version. Cloudflare continues to manage the existing domain and routes.
+
+To enable deployment, create the `production` environment under **GitHub repository Settings → Environments** and add these environment secrets.
+
+| Secret | Value |
+| --- | --- |
+| `CLOUDFLARE_ACCOUNT_ID` | Account ID for the Cloudflare account that owns the `qlineage` Worker. |
+| `CLOUDFLARE_API_TOKEN` | Cloudflare API token with **Workers Scripts: Edit** permission scoped to that account. |
+
+The Cloudflare **Edit Cloudflare Workers** template can be used to create the token. [Cloudflare Workers authentication guide](https://developers.cloudflare.com/workers/ci-cd/external-cicd/github-actions/#1-authentication)
 
 ## License
 
