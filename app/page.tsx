@@ -6,29 +6,31 @@ import './landing.css';
 export const metadata = pageMetadata(
   '/',
   'QLineage | Free SQL Lineage Visualizer',
-  'Visualize table and column lineage from SQL queries and dbt models. Trace sources, CTEs, and joins, or compare two SQL versions in your browser.',
+  'QLineage is a free SQL lineage visualizer for SQL queries and dbt models. Trace tables and columns through CTEs and joins, or compare SQL versions in your browser.',
 );
 
-const homepageUrl = new URL('/', siteUrl).href;
+const homepageUrl = new URL('/', siteUrl);
+const websiteId = homepageUrl.href + '#website';
 
 const structuredData = {
   '@context': 'https://schema.org',
   '@graph': [
     {
       '@type': 'WebSite',
-      '@id': homepageUrl + '#website',
+      '@id': websiteId,
       name: 'QLineage',
-      url: homepageUrl,
+      alternateName: homepageUrl.hostname,
+      url: homepageUrl.href,
     },
     {
       '@type': 'SoftwareApplication',
-      '@id': homepageUrl + '#application',
+      '@id': homepageUrl.href + '#application',
       name: 'QLineage',
       applicationCategory: 'DeveloperApplication',
       operatingSystem: 'Any',
       description: metadata.description,
       url: new URL('/app', siteUrl).href,
-      isPartOf: { '@id': homepageUrl + '#website' },
+      isPartOf: { '@id': websiteId },
       offers: {
         '@type': 'Offer',
         price: '0',
@@ -69,8 +71,8 @@ export default function Home() {
       <main id="main-content" tabIndex={-1}>
         <section className="landing-hero landing-wrap" aria-labelledby="hero-title">
           <div className="landing-hero-copy">
-            <h1 id="hero-title">Visualize SQL lineage in your browser</h1>
-            <p>Turn SQL queries and dbt models into interactive lineage graphs. Trace tables and columns through CTEs and joins to the final output.</p>
+            <h1 id="hero-title">QLineage SQL lineage visualizer</h1>
+            <p>Turn SQL queries and dbt models into interactive graphs in your browser. Trace tables and columns through CTEs and joins to the final output.</p>
             <div className="landing-hero-actions" id="workspace">
               <Link className="landing-button landing-button-primary" href="/app" prefetch={false}>Open workspace</Link>
               <a href="#example">See the example</a>

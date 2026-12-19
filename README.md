@@ -5,6 +5,8 @@
 
 **A private, browser-based SQL lineage workspace.** Paste a query, inspect its dependency graph, and understand the blast radius of a change without connecting QLineage to a data warehouse.
 
+[Open QLineage at qlineage.app](https://qlineage.app/)
+
 ![QLineage workspace](public/og.png)
 
 ## What it does
