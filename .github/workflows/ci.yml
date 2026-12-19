@@ -1,9 +1,11 @@
-name: Validate Cloudflare CI/CD
+name: Validate
 
 on:
+  pull_request:
   push:
     branches:
-      - codex/qlineage-cd-check-h35fkzsv
+      - main
+      - codex/**
 
 permissions:
   contents: read
@@ -43,13 +45,13 @@ jobs:
 
       - name: Identify a pull request merged into main
         id: source
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          main_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')
-          merged_pr=$(gh api "repos/$GITHUB_REPOSITORY/commits/$main_sha/pulls" | \
-            jq -r --arg sha "$main_sha" \
+          merged_pr=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" | \
+            jq -r --arg sha "$GITHUB_SHA" \
               'any(.[]; .merged_at != null and .base.ref == "main" and .merge_commit_sha == $sha)')
           echo "merged_pr=$merged_pr" >> "$GITHUB_OUTPUT"
 
@@ -64,13 +66,13 @@ jobs:
           overwrite: true
 
   deploy:
-    name: Verify Cloudflare credentials and dry run
+    name: Deploy Cloudflare Worker
     needs: quality
     if: needs.quality.outputs.merged_pr == 'true'
     runs-on: ubuntu-latest
     environment:
       name: production
-      deployment: false
+      url: https://qlineage.app
     concurrency:
       group: qlineage-production
       queue: max
@@ -96,19 +98,27 @@ jobs:
           name: worker-build
           path: dist/
 
-      - name: Check credentials against the existing Worker
+      - name: Deploy the Worker version
         shell: bash
         env:
+          GH_TOKEN: ${{ github.token }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          WRANGLER_WRITE_LOGS: "false"
         run: |
-          : "${CLOUDFLARE_ACCOUNT_ID:?Missing production account ID}"
-          : "${CLOUDFLARE_API_TOKEN:?Missing production API token}"
-          ./node_modules/.bin/wrangler deployments status --config dist/server/wrangler.json --name qlineage --json >/dev/null
-          echo "Cloudflare authenticated and found qlineage."
+          main_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')
+          if [[ "$GITHUB_SHA" != "$main_sha" ]]; then
+            echo "::notice::Skipping deployment because main has moved to $main_sha."
+            exit 0
+          fi
 
-      - name: Dry run Worker upload
-        env:
-          WRANGLER_WRITE_LOGS: "false"
-        run: ./node_modules/.bin/wrangler versions upload --dry-run --config dist/server/wrangler.json --name qlineage --keep-vars
+          : "${CLOUDFLARE_ACCOUNT_ID:?Set CLOUDFLARE_ACCOUNT_ID in the production environment}"
+          : "${CLOUDFLARE_API_TOKEN:?Set CLOUDFLARE_API_TOKEN in the production environment}"
+
+          wrangler_output=$(mktemp)
+          WRANGLER_OUTPUT_FILE_PATH="$wrangler_output" ./node_modules/.bin/wrangler versions upload \
+            --config dist/server/wrangler.json --name qlineage --keep-vars --message "GitHub $GITHUB_SHA"
+
+          version_id=$(jq -ers 'map(select(.type == "version-upload" and .worker_name == "qlineage"))
+            | last | .version_id | select(type == "string" and length > 0)' "$wrangler_output")
+          ./node_modules/.bin/wrangler versions deploy "${version_id}@100%" \
+            --config dist/server/wrangler.json --name qlineage --yes --message "GitHub $GITHUB_SHA"
