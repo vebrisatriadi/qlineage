@@ -51,8 +51,6 @@ const darkTheme = EditorView.theme({
   '.cm-content': { caretColor: '#d7f1df' },
   '.cm-cursor, .cm-dropCursor': { borderLeftColor: '#d7f1df' },
   '.cm-gutters': { backgroundColor: '#151e18', color: '#829087', borderRightColor: '#29362e' },
-  '.cm-activeLine': { backgroundColor: 'rgba(107, 151, 121, .14)' },
-  '.cm-activeLineGutter': { backgroundColor: '#1d2921' },
   '.cm-selectionBackground, &.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground': { backgroundColor: '#42664f !important' },
   '.cm-matchingBracket': { backgroundColor: '#31543e', outlineColor: '#71a283' },
 }, { dark: true });

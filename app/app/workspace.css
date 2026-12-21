@@ -177,6 +177,7 @@
 .theme-dark .panel-head,.theme-dark .inspector-head,.theme-dark .inspect-section,.theme-dark .editor-footer{border-color:#29362e}
 /* CodeMirror draws the selection behind the SQL text layer. */
 .theme-dark .code-wrap,.theme-dark .code-wrap .cm-editor,.theme-dark .code-wrap .cm-scroller{background:#111813!important;color:#cad6ce!important}
+.theme-dark .code-wrap .cm-activeLine{background:rgba(107,151,121,.14)!important}
 .theme-dark .code-wrap .cm-activeLineGutter{background:#1d2921!important}
 .theme-dark .code-wrap .cm-gutters{background:#151e18!important;color:#718077!important;border-color:#29362e!important}
 .code-wrap .cm-editor,.code-wrap .cm-content,.code-wrap .cm-gutters{font-family:var(--font-geist-mono),SFMono-Regular,Consolas,monospace!important;font-variant-ligatures:contextual}
