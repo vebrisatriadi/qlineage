@@ -30,7 +30,7 @@ QLineage turns a SQL statement into an interactive graph of sources, dbt referen
 
 QLineage analyzes SQL in the browser. It does not execute a query, connect to Snowflake, BigQuery, Redshift, Databricks, PostgreSQL, or another warehouse, and does not send pasted SQL to an application server.
 
-Named queries are stored in the browser's IndexedDB database. Theme preference is stored in `localStorage`. Use **Backup** to download the current query or **Import file** to restore a previous backup into the current query.
+Named queries are stored in the browser's IndexedDB database. Theme preference is stored in `localStorage`. Use **Download workspace backup** in the **⋯** menu to download the current query, or **Import file** in the editor to restore a backup.
 
 ## Quick start
 
@@ -55,7 +55,7 @@ If you do not use `nvm`, install Node `24.22.1` or a compatible `24.x` release b
 
 1. **Add SQL** — paste a query, import a `.sql` file, or choose **Try an example** in an empty workspace.
 2. **Visualize** — QLineage validates the input and renders the dependency graph. After you edit the SQL, **Graph out of date** indicates that the graph still reflects the last successful visualization.
-3. **Explore** — choose a search result to center its node, or select **Fit** to frame the full graph. Inspect columns and joins on the selected node, and enable **Trace** to show its upstream and downstream dependencies.
+3. **Explore** — choose a search result or select a graph node to open the inspector. Select **Fit** to frame the graph, open **Details** to inspect joins, or enable **Trace dependencies** to highlight upstream and downstream relations.
 4. **Review a change** — choose **Compare**, provide baseline and revised SQL, and review changed filters, joins, expressions, and affected output columns. Expand an affected output to see the changed upstream expression or source and its dependency path.
 5. **Switch or save a query** — choose the current query name in the editor to create, rename, or open a saved query. The editor shows autosave status. Export an image for documentation or download a JSON backup to move the current query between browser profiles.
 
@@ -70,9 +70,9 @@ QLineage recognizes common analytics-query constructs across PostgreSQL, Snowfla
 - Projections, aliases, aggregates, and casts
 - dbt `ref()` and `source()` references
 
-Select a column in **Final output columns** to trace its projection through CTEs and subqueries. Expand **Partial lineage** above the graph to see which SQL dependencies could not be mapped. Column lineage tracks inputs to the selected expression. Use **Trace** to inspect table dependencies such as joins and filters.
+Select a column in **Final output columns** to trace its projection through CTEs and subqueries. Expand **Partial lineage** above the graph to see which SQL dependencies could not be mapped. Column lineage tracks inputs to the selected expression. Use **Trace dependencies** in the inspector to explore table dependencies such as joins and filters.
 
-To see downstream impact, select a table or dbt model on the graph and choose a source column in the inspector. For a CTE or subquery, choose a column and switch to **Downstream**. The inspector lists affected projections and the graph highlights their paths. Unresolved SQL expressions may leave the results incomplete. Use **Trace** to explore dependencies through filters and joins.
+To see downstream impact, select a table or dbt model on the graph and choose a source column in the inspector. For a CTE or subquery, choose a column and switch to **Downstream**. The inspector lists affected projections and the graph highlights their paths. Unresolved SQL expressions may leave the results incomplete.
 
 Open **Schema** to paste or import JSON for the current query. Use the source labels shown on the graph and list columns in source order. For example, `{"sales.orders":["id","user_id","amount"],"users":["id","email"]}` lets QLineage expand simple `SELECT *` projections and resolve unqualified columns when only one known relation contains them. Wildcard modifiers, merged join columns, and inputs with insufficient schema can remain unresolved.
 
