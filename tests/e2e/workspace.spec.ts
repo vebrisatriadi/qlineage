@@ -97,12 +97,13 @@ test('compares the editor SQL with a baseline and reports a changed filter', asy
 });
 
 test('shows downstream impact from a source and switches column direction on a CTE', async ({ page }) => {
+  await page.emulateMedia({ colorScheme: 'dark' });
   await page.goto('/app');
   const visualize = page.getByRole('button', { name: 'Visualize', exact: true });
   await expect(visualize).toBeEnabled();
   await page.getByRole('textbox', { name: 'SQL editor' }).fill(`
-    WITH net AS (SELECT amount - discount AS net_amount FROM orders),
-         fees AS (SELECT fee AS fee_amount FROM orders)
+    WITH net (net_amount) AS (SELECT amount - discount FROM "sales"."orders"),
+         fees AS (SELECT fee AS fee_amount FROM "sales"."orders")
     SELECT net_amount AS revenue, fee_amount FROM net CROSS JOIN fees
   `);
   await visualize.click();
@@ -110,8 +111,10 @@ test('shows downstream impact from a source and switches column direction on a C
   const graph = page.getByRole('region', { name: 'SQL lineage graph' });
   const inspector = page.getByRole('complementary', { name: 'Node inspector' });
   const fees = graph.getByRole('button', { name: /\bfees\b/ });
-  await graph.getByRole('button', { name: /\borders\b/ }).press('Enter');
-  await expect(inspector.getByRole('heading', { name: 'orders', exact: true })).toBeFocused();
+  await graph.getByRole('button', { name: /sales\.orders/ }).press('Enter');
+  await expect(inspector.getByRole('heading', { name: 'sales.orders', exact: true })).toBeFocused();
+  await expect(page.getByRole('textbox', { name: 'SQL editor' })).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)');
+  await expect(page.locator('.cm-line.cm-activeLine').first()).toHaveCSS('background-color', 'rgba(107, 151, 121, 0.14)');
   await expect(page.locator('.cm-selectionBackground').first()).toBeVisible();
   await inspector.getByRole('button', { name: 'amount', exact: true }).click();
   await expect(inspector.getByRole('heading', { name: 'Affected final outputs (1)' })).toBeVisible();
@@ -126,7 +129,7 @@ test('shows downstream impact from a source and switches column direction on a C
   await expect(page.locator('.cm-selectionBackground').first()).toBeVisible();
   await expect(page.getByRole('textbox', { name: 'SQL editor' })).not.toBeFocused();
   await inspector.getByRole('button', { name: 'net_amount', exact: true }).click();
-  await expect(inspector.getByText('orders.amount', { exact: true })).toBeVisible();
+  await expect(inspector.getByText('sales.orders.amount', { exact: true })).toBeVisible();
   await inspector.getByRole('button', { name: 'Downstream', exact: true }).click();
   await expect(inspector.getByText('FINAL OUTPUT.revenue', { exact: true })).toBeVisible();
   await expect(graph.getByText('Downstream impact of net_amount', { exact: true })).toBeVisible();

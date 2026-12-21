@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { parseSql, validateSql } from '../app/lib/sql-parser.ts';
+import { findSqlRelationRange, parseSql, validateSql } from '../app/lib/sql-parser.ts';
 
 function parseValidSql(sql) {
   assert.deepEqual(validateSql(sql), []);
@@ -105,6 +105,25 @@ test('parses quoted source names containing spaces and SQL keywords', () => {
     ['join', 'FINAL OUTPUT', 'inner'],
   ]);
   assert.deepEqual(result.edges[1].joinColumns, ['id']);
+});
+
+test('locates CTE definitions and quoted relation references in the original editor SQL', () => {
+  const cte = `"Customer Monthly" (customer_id, revenue) AS NOT MATERIALIZED (
+    SELECT customer_id, revenue FROM "sales"."orders"
+  )`;
+  const sql = `{{ config(materialized='view') }}
+    -- ignore FROM "sales"."orders" here
+    WITH ${cte}
+    SELECT customer_id, revenue FROM "Customer Monthly"
+  `;
+  const result = parseValidSql(sql);
+  for (const [kind, expected] of [['cte', cte], ['source', '"sales"."orders"']]) {
+    const node = result.nodes.find((node) => node.kind === kind);
+    const range = findSqlRelationRange(sql, kind, node.sqlIdentifier);
+    assert.ok(range);
+    assert.equal(sql.slice(range.from, range.to), expected);
+    assert.equal(range.from, kind === 'cte' ? sql.indexOf(cte) : sql.indexOf(expected, sql.indexOf(cte)));
+  }
 });
 
 test('traces real relation and filter subqueries', () => {
