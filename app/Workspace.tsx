@@ -2,6 +2,7 @@
 
 import { ChangeEvent, MouseEvent as ReactMouseEvent, WheelEvent as ReactWheelEvent, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { SqlEditor } from './components/SqlEditor';
+import type { SqlJumpRequest } from './components/SqlEditor';
 import { SqlComparison } from './components/SqlComparison';
 import { NodeSearch } from './components/NodeSearch';
 import { ColumnInspector } from './components/ColumnInspector';
@@ -53,7 +54,7 @@ type CanvasProps = {
   result: ParseResult;
   selected: string;
   onSelect: (id: string) => void;
-  onInspect: (id: string, moveFocus: boolean) => void;
+  onInspect: (node: FlowNode, moveFocus: boolean) => void;
   multiSelected: Set<string>;
   setMultiSelected: React.Dispatch<React.SetStateAction<Set<string>>>;
   matchingIds: ReadonlySet<string> | null;
@@ -620,7 +621,7 @@ const Canvas = memo(function Canvas({
                   });
                 } else {
                   setMultiSelected(new Set([node.id]));
-                  onInspect(node.id, event.detail === 0);
+                  onInspect(node, event.detail === 0);
                 }
               }}
             >
@@ -656,7 +657,7 @@ function ColumnPreview({ fields }: { fields: FlowNode['fields'] }) {
   );
 }
 
-const UpstreamDependencies = memo(function UpstreamDependencies({ edges, nodes, onSelect }: { edges: FlowEdge[]; nodes: FlowNode[]; onSelect: (id: string) => void }) {
+const UpstreamDependencies = memo(function UpstreamDependencies({ edges, nodes, onSelect }: { edges: FlowEdge[]; nodes: FlowNode[]; onSelect: (node: FlowNode) => void }) {
   const nodeById = useMemo(() => new Map(nodes.map((node) => [node.id, node])), [nodes]);
   return <section className="inspect-section upstream-section">
     <div className="section-title"><h3>UPSTREAM COLUMNS</h3><span>{edges.length}</span></div>
@@ -665,7 +666,7 @@ const UpstreamDependencies = memo(function UpstreamDependencies({ edges, nodes, 
         const node = nodeById.get(edge.from);
         if (!node) return null;
         return <div className="dependency-card" key={edge.id}>
-          <button onClick={() => onSelect(edge.from)}><i className={`mini-icon ${node.isRecursive ? 'recursive' : node.kind}`}>↳</i><span><strong>{node.label}</strong><small>{edge.kind === 'from' ? 'Direct source' : edge.kind === 'filter' ? 'Filter subquery' : `${edge.kind.toUpperCase()} JOIN`}</small></span><b>›</b></button>
+          <button onClick={() => onSelect(node)}><i className={`mini-icon ${node.isRecursive ? 'recursive' : node.kind}`}>↳</i><span><strong>{node.label}</strong><small>{edge.kind === 'from' ? 'Direct source' : edge.kind === 'filter' ? 'Filter subquery' : `${edge.kind.toUpperCase()} JOIN`}</small></span><b>›</b></button>
           <ColumnPreview fields={node.fields} />
         </div>;
       })}
@@ -692,7 +693,7 @@ export default function Workspace() {
   const [leftWidth, setLeftWidth] = useState(388);
   const [rightWidth, setRightWidth] = useState(306);
   const [resizing, setResizing] = useState<'left' | 'right' | null>(null);
-  const [jumpRequest, setJumpRequest] = useState<{ node: FlowNode; requestId: number } | null>(null);
+  const [jumpRequest, setJumpRequest] = useState<SqlJumpRequest | null>(null);
   const [workspaceLayout, setWorkspaceLayout] = useState<WorkspaceLayout | null>(null);
   const [schema, setSchema] = useState<RelationSchema>({});
   const [workspaceLoaded, setWorkspaceLoaded] = useState(false);
@@ -742,16 +743,18 @@ export default function Workspace() {
   const handleSelectNode = useCallback((id: string) => {
     setViewportRequest(null);
     clearTrace();
+    setJumpRequest(null);
     setSelected(id);
   }, [clearTrace]);
-  const inspectNode = useCallback((id: string, moveFocus: boolean) => {
-    handleSelectNode(id);
-    if (window.matchMedia('(max-width: 860px)').matches) setShowEditor(false);
+  const inspectNode = useCallback((node: FlowNode, moveFocus: boolean) => {
+    handleSelectNode(node.id);
+    setJumpRequest({ node, focusEditor: false });
+    setShowEditor(!window.matchMedia('(max-width: 860px)').matches);
     setShowInspector(true);
     if (moveFocus) focusWorkspaceControl('inspector-heading');
   }, [handleSelectNode]);
   const selectSearchResult = (node: FlowNode) => {
-    inspectNode(node.id, true);
+    inspectNode(node, true);
     setMultiSelected(new Set([node.id]));
     setQuery('');
     setViewportRequest({ kind: 'center', nodeId: node.id });
@@ -912,6 +915,7 @@ export default function Workspace() {
     setWorkspaceLayout(null);
     setParsedSql(value);
     clearTrace();
+    setJumpRequest(null);
     setVisualizeCount((count) => count + 1);
     setSelected('');
     setMultiSelected(new Set());
@@ -983,7 +987,7 @@ export default function Workspace() {
   };
   const resizeSidebar = (event: ReactMouseEvent<HTMLDivElement>) => { if (!resizing) return; if (resizing === 'left') setLeftWidth(Math.max(260, Math.min(620, event.clientX))); else setRightWidth(Math.max(260, Math.min(520, window.innerWidth - event.clientX))); };
   const jumpToSql = (node: FlowNode) => {
-    setJumpRequest((request) => ({ node, requestId: (request?.requestId || 0) + 1 }));
+    setJumpRequest({ node, focusEditor: true });
     setShowEditor(true);
     if (window.matchMedia('(max-width: 860px)').matches) setShowInspector(false);
   };
@@ -1027,7 +1031,7 @@ export default function Workspace() {
         validationErrors={validationErrors} sqlWarnings={sqlWarnings} onChange={(value) => { setSql(value); setSqlWarnings(findSelectStarWarnings(value)); if (validationErrors.length) setValidationErrors([]); }} onUpload={upload} onVisualize={visualize} onCompare={() => setShowComparison(true)} onHide={() => {
         setShowEditor(false);
         focusWorkspaceControl('open-editor');
-      }} jumpTo={jumpRequest} />
+      }} jumpTo={showEditor ? jumpRequest : null} />
       {showEditor && <div className="sidebar-resizer left" style={{ left: leftWidth - 3 }} onMouseDown={() => setResizing('left')} aria-hidden="true" />}
       <Canvas
         key={visualizeCount}
@@ -1081,7 +1085,7 @@ export default function Workspace() {
             </div>
             {incoming.length > 0 && <details key={selectedNode.id} className="inspector-details">
               <summary>Details</summary>
-              <UpstreamDependencies edges={incoming} nodes={result.nodes} onSelect={(id) => { inspectNode(id, true); setMultiSelected(new Set([id])); }} />
+              <UpstreamDependencies edges={incoming} nodes={result.nodes} onSelect={(node) => { inspectNode(node, true); setMultiSelected(new Set([node.id])); }} />
               {joins.length > 0 && <section className="inspect-section join-section">
                 <div className="section-title"><h3>JOIN CONDITIONS</h3><span>{joins.length}</span></div>
                 {joins.map((edge) => <div className="join-code" key={edge.id}>
