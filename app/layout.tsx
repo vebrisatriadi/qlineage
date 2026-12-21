@@ -1,7 +1,10 @@
 import type { Metadata } from 'next';
 import { Geist, Geist_Mono } from 'next/font/google';
+import Script from 'next/script';
 import './globals.css';
 import { siteUrl } from './lib/site-url';
+
+const googleAnalyticsId = 'G-3D4B2TPVX0';
 
 const geistSans = Geist({
   variable: '--font-geist-sans',
@@ -37,6 +40,21 @@ export default function RootLayout({
         className={`${geistSans.variable} ${geistMono.variable} antialiased`}
       >
         {children}
+        <Script id="google-analytics" strategy="afterInteractive">
+          {`(() => {
+  if (window.location.origin !== 'https://qlineage.app') return;
+
+  window.dataLayer = window.dataLayer || [];
+  window.gtag = function () { window.dataLayer.push(arguments); };
+  window.gtag('js', new Date());
+  window.gtag('config', '${googleAnalyticsId}');
+
+  const tag = document.createElement('script');
+  tag.async = true;
+  tag.src = 'https://www.googletagmanager.com/gtag/js?id=${googleAnalyticsId}';
+  document.head.appendChild(tag);
+})();`}
+        </Script>
       </body>
     </html>
   );
