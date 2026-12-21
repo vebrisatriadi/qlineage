@@ -9,6 +9,11 @@ import { tags } from '@lezer/highlight';
 import { EditorView } from '@codemirror/view';
 import type { FlowNode } from '../lib/lineage-types';
 
+export type SqlJumpRequest = {
+  node: Pick<FlowNode, 'kind' | 'label' | 'sql'>;
+  focusEditor: boolean;
+};
+
 type SqlEditorProps = {
   value: string;
   darkMode: boolean;
@@ -21,7 +26,7 @@ type SqlEditorProps = {
   onVisualize: () => void;
   onCompare: () => void;
   onHide: () => void;
-  jumpTo: { node: Pick<FlowNode, 'kind' | 'label' | 'sql'>; requestId: number } | null;
+  jumpTo: SqlJumpRequest | null;
 };
 
 const lightTheme = EditorView.theme({
@@ -167,7 +172,7 @@ export function SqlEditor({ value, darkMode, ready, workspaceTools, validationEr
         selection: { anchor: range.from, head: range.to },
         effects: EditorView.scrollIntoView(range.from, { y: 'center' }),
       });
-      view.focus();
+      if (jumpTo.focusEditor) view.focus();
     });
     return () => window.cancelAnimationFrame(frame);
   }, [jumpTo]);

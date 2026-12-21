@@ -69,7 +69,11 @@ test('shows the stale graph warning on a narrow screen with the editor closed', 
   await expect(visualize).toBeEnabled();
   await editor.fill('SELECT amount FROM orders');
   await visualize.click();
+  await page.getByRole('region', { name: 'SQL lineage graph' }).getByRole('button', { name: /FINAL OUTPUT/ }).click();
+  await expect(page.getByRole('complementary', { name: 'Node inspector' })).toBeVisible();
+  await expect(editor).toBeHidden();
   await openEditor.click();
+  await expect(page.locator('.cm-selectionBackground').first()).toBeVisible();
   await editor.fill('SELECT amount FROM refunds');
   await page.getByRole('button', { name: 'Hide SQL editor' }).click();
   await expect(page.getByText('Graph out of date.', { exact: true })).toBeVisible();
@@ -107,6 +111,8 @@ test('shows downstream impact from a source and switches column direction on a C
   const inspector = page.getByRole('complementary', { name: 'Node inspector' });
   const fees = graph.getByRole('button', { name: /\bfees\b/ });
   await graph.getByRole('button', { name: /\borders\b/ }).press('Enter');
+  await expect(inspector.getByRole('heading', { name: 'orders', exact: true })).toBeFocused();
+  await expect(page.locator('.cm-selectionBackground').first()).toBeVisible();
   await inspector.getByRole('button', { name: 'amount', exact: true }).click();
   await expect(inspector.getByRole('heading', { name: 'Affected final outputs (1)' })).toBeVisible();
   await expect(inspector.getByText('FINAL OUTPUT.revenue', { exact: true })).toBeVisible();
@@ -116,7 +122,9 @@ test('shows downstream impact from a source and switches column direction on a C
   await graph.getByRole('button', { name: 'Clear', exact: true }).click();
   await expect(fees).not.toHaveClass(/\btrace-muted\b/);
 
-  await graph.getByRole('button', { name: /\bnet\b/ }).press('Enter');
+  await graph.getByRole('button', { name: /\bnet\b/ }).click();
+  await expect(page.locator('.cm-selectionBackground').first()).toBeVisible();
+  await expect(page.getByRole('textbox', { name: 'SQL editor' })).not.toBeFocused();
   await inspector.getByRole('button', { name: 'net_amount', exact: true }).click();
   await expect(inspector.getByText('orders.amount', { exact: true })).toBeVisible();
   await inspector.getByRole('button', { name: 'Downstream', exact: true }).click();
