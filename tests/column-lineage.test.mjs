@@ -1,10 +1,60 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { traceColumn } from '../app/lib/column-lineage.ts';
+import { getImpactSourceColumns, traceColumn, traceColumnImpact } from '../app/lib/column-lineage.ts';
 import { applyRelationSchema, parseRelationSchema } from '../app/lib/relation-schema.ts';
 import { parseSql } from '../app/lib/sql-parser.ts';
 
 const outputId = 'FINAL OUTPUT';
+
+test('traces downstream across branches without including unrelated columns or edges', () => {
+  const result = parseSql(`
+    WITH net AS (SELECT amount - discount AS net_amount FROM orders),
+         gross AS (SELECT AMOUNT AS gross_amount FROM orders),
+         fees AS (SELECT fee AS fee_amount FROM orders)
+    SELECT net_amount AS revenue, gross_amount AS revenue, fee_amount
+    FROM net CROSS JOIN gross CROSS JOIN fees
+  `);
+  const source = getImpactSourceColumns(result, 'orders').find(({ name }) => name.toLowerCase() === 'amount');
+  const impact = traceColumnImpact(result, 'orders', source.key);
+  assert.deepEqual(impact.affected.map(({ nodeId, index, column }) => [nodeId, index, column]), [
+    ['net', 0, 'net_amount'],
+    ['gross', 0, 'gross_amount'],
+    [outputId, 0, 'revenue'],
+    [outputId, 1, 'revenue'],
+  ]);
+  assert.equal(impact.hasUnresolved, false);
+  assert.deepEqual(result.edges.filter(({ id }) => impact.edgeIds.has(id)).map(({ from, to }) => [from, to]), [
+    ['orders', 'net'], ['orders', 'gross'], ['net', outputId], ['gross', outputId],
+  ]);
+  assert.deepEqual(traceColumnImpact(result, 'net', 0).affected.map(({ nodeId, index }) => [nodeId, index]), [[outputId, 0]]);
+});
+
+test('keeps confirmed source impact and flags ambiguous downstream expressions', () => {
+  const parsed = parseSql(`
+    WITH intermediate AS (SELECT o.id, amount AS net FROM orders o CROSS JOIN fees f)
+    SELECT id, net FROM intermediate
+  `);
+  const unqualified = applyRelationSchema(parsed, { orders: ['id', 'amount', 'unused'] });
+  assert.deepEqual(getImpactSourceColumns(unqualified, 'orders').map(({ name }) => name), ['id', 'amount', 'unused']);
+  assert.deepEqual(traceColumnImpact(unqualified, 'orders', 'id').affected.map(({ column }) => column), ['id', 'id']);
+  assert.deepEqual(traceColumnImpact(unqualified, 'orders', 'amount').affected, []);
+  assert.equal(traceColumnImpact(unqualified, 'orders', 'amount').hasUnresolved, true);
+
+  const resolved = applyRelationSchema(parsed, { orders: ['id', 'amount', 'unused'], fees: ['fee'] });
+  assert.deepEqual(traceColumnImpact(resolved, 'orders', 'amount').affected.map(({ column }) => column), ['net', 'net']);
+  assert.deepEqual(traceColumnImpact(resolved, 'orders', 'unused').affected, []);
+  assert.equal(traceColumnImpact(resolved, 'orders', 'amount').hasUnresolved, false);
+});
+
+test('traces schema-expanded dbt source columns and keeps case-sensitive names separate', () => {
+  const result = applyRelationSchema(parseSql(`
+    WITH expanded AS (SELECT o.* FROM {{ ref('orders') }} o)
+    SELECT "Amount" AS gross, "amount" AS net FROM expanded
+  `), { orders: ['Amount', 'amount'] });
+  const impact = traceColumnImpact(result, 'orders', 'Amount');
+  assert.deepEqual(impact.affected.map(({ column }) => column), ['Amount', 'gross']);
+  assert.equal(impact.hasUnresolved, false);
+});
 
 test('traces aliased expressions through CTEs and highlights only their graph edges', () => {
   const result = parseSql(`
@@ -93,6 +143,24 @@ test('keeps quoted aliases case-sensitive and duplicate output names selectable 
   `);
   assert.deepEqual(traceColumn(result, outputId, 0).sources, [{ relation: 'orders', column: 'amount' }]);
   assert.deepEqual(traceColumn(result, outputId, 1).sources, [{ relation: 'orders', column: 'discount' }]);
+});
+
+test('traces date truncation inputs without treating date parts as source columns', () => {
+  const result = parseSql(`
+    SELECT DATE_TRUNC(COALESCE(order_date, created_at), MONTH) AS month_start,
+           DATE_TRUNC(order_date, WEEK(MONDAY)) AS week_start,
+           DATE_TRUNC('month', month) AS existing_month,
+           TIMESTAMP_TRUNC(created_at, DAY, timezone) AS local_day
+    FROM orders
+  `);
+  assert.deepEqual(result.nodes.find(({ id }) => id === 'orders').fields.map(({ name }) => name), [
+    'order_date', 'created_at', 'month', 'timezone',
+  ]);
+  for (const [index, columns] of [['order_date', 'created_at'], ['order_date'], ['month'], ['created_at', 'timezone']].entries()) {
+    const trace = traceColumn(result, outputId, index);
+    assert.deepEqual(trace.sources, columns.map((column) => ({ relation: 'orders', column })));
+    assert.deepEqual(trace.unresolved, []);
+  }
 });
 
 test('distinguishes a dbt model from a CTE with the same name', () => {

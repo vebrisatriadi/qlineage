@@ -1,0 +1,123 @@
+import { expect, test } from '@playwright/test';
+
+test('keeps the last graph visible while editing and restores a pending draft after reload', async ({ page }) => {
+  await page.goto('/app');
+  const editor = page.getByRole('textbox', { name: 'SQL editor' });
+  const visualize = page.getByRole('button', { name: 'Visualize', exact: true });
+  const graph = page.getByRole('region', { name: 'SQL lineage graph' });
+  const stale = graph.getByText('Graph out of date.', { exact: true });
+  const orders = graph.getByRole('button', { name: /orders/ });
+  const refunds = graph.getByRole('button', { name: /refunds/ });
+  const saved = page.getByText('Saved locally', { exact: true });
+  const initial = 'SELECT amount FROM orders';
+  const revised = 'SELECT amount FROM refunds';
+
+  await expect(visualize).toBeEnabled();
+  await editor.fill(initial);
+  await expect(stale).toHaveCount(0);
+  await visualize.click();
+  await expect(orders).toBeVisible();
+
+  await editor.fill(revised);
+  await expect(stale).toBeVisible();
+  await expect(orders).toBeVisible();
+  await expect(refunds).toHaveCount(0);
+  await editor.fill(initial);
+  await expect(stale).toHaveCount(0);
+
+  await editor.fill(initial + '; ' + revised);
+  await visualize.click();
+  await expect(page.getByRole('alert')).toContainText('Use one SQL statement');
+  await expect(stale).toBeVisible();
+  await expect(orders).toBeVisible();
+
+  await editor.fill(revised);
+  await expect(saved).toBeVisible();
+  await page.reload();
+  await expect(editor).toHaveText(revised);
+  await expect(stale).toBeVisible();
+  await expect(orders).toBeVisible();
+  await visualize.click();
+  await expect(refunds).toBeVisible();
+  await expect(orders).toHaveCount(0);
+  await expect(stale).toHaveCount(0);
+});
+
+test('shows sources for a date-truncated output in the column inspector', async ({ page }) => {
+  await page.goto('/app');
+  const visualize = page.getByRole('button', { name: 'Visualize', exact: true });
+  await expect(visualize).toBeEnabled();
+  await page.getByRole('textbox', { name: 'SQL editor' }).fill(
+    'SELECT DATE_TRUNC(order_date, MONTH) AS month_start FROM orders',
+  );
+  await visualize.click();
+  const inspector = page.getByRole('complementary', { name: 'Node inspector' });
+  await inspector.getByRole('button', { name: 'month_start', exact: true }).click();
+  await expect(inspector.getByText('orders.order_date', { exact: true })).toBeVisible();
+  await expect(inspector.getByText('orders.MONTH', { exact: true })).toHaveCount(0);
+});
+
+test('shows the stale graph warning on a narrow screen with the editor closed', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto('/app');
+  const visualize = page.getByRole('button', { name: 'Visualize', exact: true });
+  const editor = page.getByRole('textbox', { name: 'SQL editor' });
+  const openEditor = page.getByRole('button', { name: 'Show SQL editor' });
+  await openEditor.click();
+  await expect(visualize).toBeEnabled();
+  await editor.fill('SELECT amount FROM orders');
+  await visualize.click();
+  await openEditor.click();
+  await editor.fill('SELECT amount FROM refunds');
+  await page.getByRole('button', { name: 'Hide SQL editor' }).click();
+  await expect(page.getByText('Graph out of date.', { exact: true })).toBeVisible();
+});
+
+test('compares the editor SQL with a baseline and reports a changed filter', async ({ page }) => {
+  await page.goto('/app');
+  const compare = page.getByRole('button', { name: 'Compare', exact: true });
+  await expect(compare).toBeEnabled();
+  const baseline = "SELECT amount FROM orders WHERE status = 'paid'";
+  const revised = baseline.replace('paid', 'refunded');
+  await page.getByRole('textbox', { name: 'SQL editor' }).fill(revised);
+  await compare.click();
+
+  const dialog = page.getByRole('dialog', { name: 'Compare SQL versions' });
+  await dialog.getByLabel('Baseline SQL').fill(baseline);
+  await expect(dialog.getByLabel('New SQL')).toHaveValue(revised);
+  await dialog.getByRole('button', { name: 'Compare versions' }).click();
+  await expect(dialog.getByText("WHERE status = 'paid'", { exact: true })).toBeVisible();
+  await expect(dialog.getByText("WHERE status = 'refunded'", { exact: true })).toBeVisible();
+});
+
+test('shows downstream impact from a source and switches column direction on a CTE', async ({ page }) => {
+  await page.goto('/app');
+  const visualize = page.getByRole('button', { name: 'Visualize', exact: true });
+  await expect(visualize).toBeEnabled();
+  await page.getByRole('textbox', { name: 'SQL editor' }).fill(`
+    WITH net AS (SELECT amount - discount AS net_amount FROM orders),
+         fees AS (SELECT fee AS fee_amount FROM orders)
+    SELECT net_amount AS revenue, fee_amount FROM net CROSS JOIN fees
+  `);
+  await visualize.click();
+
+  const graph = page.getByRole('region', { name: 'SQL lineage graph' });
+  const inspector = page.getByRole('complementary', { name: 'Node inspector' });
+  const fees = graph.getByRole('button', { name: /\bfees\b/ });
+  await graph.getByRole('button', { name: /\borders\b/ }).press('Enter');
+  await inspector.getByRole('button', { name: 'amount', exact: true }).click();
+  await expect(inspector.getByRole('heading', { name: 'Affected final outputs (1)' })).toBeVisible();
+  await expect(inspector.getByText('FINAL OUTPUT.revenue', { exact: true })).toBeVisible();
+  await expect(inspector.getByText('net.net_amount', { exact: true })).toBeVisible();
+  await expect(graph.getByText('Downstream impact of amount', { exact: true })).toBeVisible();
+  await expect(fees).toHaveClass(/\btrace-muted\b/);
+  await graph.getByRole('button', { name: 'Clear', exact: true }).click();
+  await expect(fees).not.toHaveClass(/\btrace-muted\b/);
+
+  await graph.getByRole('button', { name: /\bnet\b/ }).press('Enter');
+  await inspector.getByRole('button', { name: 'net_amount', exact: true }).click();
+  await expect(inspector.getByText('orders.amount', { exact: true })).toBeVisible();
+  await inspector.getByRole('button', { name: 'Downstream', exact: true }).click();
+  await expect(inspector.getByText('FINAL OUTPUT.revenue', { exact: true })).toBeVisible();
+  await expect(graph.getByText('Downstream impact of net_amount', { exact: true })).toBeVisible();
+});

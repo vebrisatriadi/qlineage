@@ -18,8 +18,19 @@ export function parseRelationSchema(json: string): RelationSchema | null {
   }
 }
 
-function columnIdentifier(name: string) {
-  return /^[a-z_][\w$]*$/i.test(name) ? name : `"${name.replaceAll('"', '""')}"`;
+function columnIdentifier(name: string, quote = false) {
+  return !quote && /^[a-z_][\w$]*$/i.test(name) ? name : `"${name.replaceAll('"', '""')}"`;
+}
+
+function schemaIdentifiers(names: string[]) {
+  const seen = new Set<string>();
+  const collisions = new Set<string>();
+  for (const name of names) {
+    const folded = name.toLowerCase();
+    if (seen.has(folded)) collisions.add(folded);
+    seen.add(folded);
+  }
+  return names.map((name) => columnIdentifier(name, collisions.has(name.toLowerCase())));
 }
 
 export function matchingSourceColumns(names: string[], requested: string) {
@@ -56,7 +67,7 @@ export function applyRelationSchema(result: ParseResult, schema: RelationSchema)
       const fields: ColumnProjection[] = [];
       for (const relation of relations) {
         const known = sourceColumns.get(relation.nodeId);
-        const identifiers = known?.map(columnIdentifier) ?? expand(relation.nodeId)?.columns.map((field) => field.identifier);
+        const identifiers = known ? schemaIdentifiers(known) : expand(relation.nodeId)?.columns.map((field) => field.identifier);
         if (!identifiers?.length) return [column];
         const qualifier = identifierParts(relation.qualifiers[0]);
         for (const identifier of identifiers) {
