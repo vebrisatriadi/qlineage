@@ -30,6 +30,20 @@ test('ignores relation keywords and subquery syntax in string literals', () => {
   assert.deepEqual(edgeList(result), [['actual_table', 'FINAL OUTPUT', 'from']]);
 });
 
+test('rejects multiple SQL statements without counting semicolons in literals, comments or dbt templates', () => {
+  assert.match(validateSql('SELECT id FROM orders; SELECT price FROM payments;')[0], /one SQL statement/);
+  assert.match(validateSql("SELECT id FROM orders; 'extra statement'")[0], /one SQL statement/);
+  const single = parseValidSql(`
+    {{ config(pre_hook='SELECT 1; SELECT 2;') }}
+    SELECT 'a;b' AS label, $$c;d$$ AS other FROM orders; -- comment ;
+  `);
+  assert.deepEqual(edgeList(single), [['orders', 'FINAL OUTPUT', 'from']]);
+  const legacy = parseSql('SELECT id FROM orders; SELECT price FROM payments;');
+  assert.match(legacy.relationIssues[0].reason, /one SQL statement/);
+  const trailing = parseValidSql('SELECT 1 AS amount;;');
+  assert.deepEqual(trailing.projections.get('FINAL OUTPUT').columns.map(({ name }) => name), ['amount']);
+});
+
 test('resolves unquoted CTE references to their declared names', () => {
   const result = parseValidSql(`
     WITH orders AS (SELECT id FROM raw_orders),

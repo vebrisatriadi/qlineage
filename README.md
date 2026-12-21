@@ -20,6 +20,7 @@ QLineage turns a SQL statement into an interactive graph of sources, dbt referen
 | **Impact tracing** | Highlights the upstream inputs and downstream consumers for the selected node. |
 | **Column context** | Shows projected fields and detected join fields. |
 | **Column lineage** | Select a projected column to see the source columns and intermediate projections that feed its expression. |
+| **Downstream column impact** | Select a source column to find the intermediate and final output columns that use it. |
 | **Version comparison** | Validates both SQL versions and shows before-and-after snippets for changes to filters, joins, and output expressions. |
 | **SQL guardrails** | Blocks common structural errors, including duplicate CTE names, and flags `SELECT *` as a review warning. |
 | **Saved queries** | Keeps named queries, their graph layouts, and optional schemas in the browser, with portable JSON backups. |
@@ -53,7 +54,7 @@ If you do not use `nvm`, install Node `24.22.1` or a compatible `24.x` release b
 ## Daily workflow
 
 1. **Add SQL** — paste a query, import a `.sql` file, or choose **Try an example** in an empty workspace.
-2. **Visualize** — QLineage validates the input and renders the dependency graph.
+2. **Visualize** — QLineage validates the input and renders the dependency graph. After you edit the SQL, **Graph out of date** indicates that the graph still reflects the last successful visualization.
 3. **Explore** — choose a search result to center its node, or select **Fit** to frame the full graph. Inspect columns and joins on the selected node, and enable **Trace** to show its upstream and downstream dependencies.
 4. **Review a change** — choose **Compare**, provide baseline and revised SQL, and review changed filters, joins, expressions, and affected output columns. Expand an affected output to see the changed upstream expression or source and its dependency path.
 5. **Switch or save a query** — choose the current query name in the editor to create, rename, or open a saved query. The editor shows autosave status. Export an image for documentation or download a JSON backup to move the current query between browser profiles.
@@ -71,9 +72,11 @@ QLineage recognizes common analytics-query constructs across PostgreSQL, Snowfla
 
 Select a column in **Final output columns** to trace its projection through CTEs and subqueries. Expand **Partial lineage** above the graph to see which SQL dependencies could not be mapped. Column lineage tracks inputs to the selected expression. Use **Trace** to inspect table dependencies such as joins and filters.
 
+To see downstream impact, select a table or dbt model on the graph and choose a source column in the inspector. For a CTE or subquery, choose a column and switch to **Downstream**. The inspector lists affected projections and the graph highlights their paths. Unresolved SQL expressions may leave the results incomplete. Use **Trace** to explore dependencies through filters and joins.
+
 Open **Schema** to paste or import JSON for the current query. Use the source labels shown on the graph and list columns in source order. For example, `{"sales.orders":["id","user_id","amount"],"users":["id","email"]}` lets QLineage expand simple `SELECT *` projections and resolve unqualified columns when only one known relation contains them. Wildcard modifiers, merged join columns, and inputs with insufficient schema can remain unresolved.
 
-It is a structural analyzer rather than a database compiler. Generated SQL, macros with runtime branches, stored procedures, temporary objects, schema-derived wildcard columns, and vendor-specific syntax can require confirmation in the warehouse, dbt manifest, catalog, or test suite.
+Each visualization or side of a comparison accepts one SQL statement. Generated SQL, macros with runtime branches, stored procedures, temporary objects, schema-derived wildcard columns, and vendor-specific syntax can require confirmation in the warehouse, dbt manifest, catalog, or test suite.
 
 ## Commands
 
@@ -81,7 +84,9 @@ It is a structural analyzer rather than a database compiler. Generated SQL, macr
 | --- | --- |
 | `npm run dev` | Run the local development server. |
 | `npm run lint` | Check the source with ESLint. |
-| `npm test` | Run SQL parser regression tests. |
+| `npm test` | Run the unit and regression tests. |
+| `npm run test:e2e` | Run the Chromium workspace tests against a local server. Install Chromium first with `npx playwright install --only-shell chromium`. |
+| `npm run bench:lineage` | Measure validation, parsing, and Compare on synthetic queries. Run on the same machine and Node version to compare results. |
 | `npm run build` | Build the production Vinext bundle. |
 | `npm run start` | Serve the production bundle after building. |
 
@@ -124,12 +129,12 @@ The parser and visualizer run on the client. Each saved query has a name, draft 
 - Keep parsing deterministic and client-side. Cover new parser behavior with regression tests.
 - Keep shared data contracts in `app/lib/lineage-types.ts`; avoid redefining node or edge shapes in components.
 - Keep editor-specific browser behavior in `SqlEditor` and graph calculations in `app/lib`.
-- Run `npm run lint`, `npm test`, and `npm run build` before opening a pull request.
+- Run `npm run lint`, `npm test`, `npm run test:e2e`, and `npm run build` before opening a pull request.
 - Preserve the privacy model: a new feature must not upload submitted SQL by default.
 
 ## CI/CD
 
-Every pull request and push to `main` or a `codex/*` branch runs `npm ci`, `npm run lint`, `npm test`, and `npm run build` on the Node version pinned in `.nvmrc`.
+Every pull request and push to `main` or a `codex/*` branch installs dependencies and runs lint, unit tests, Chromium workspace tests, the lineage benchmark, and the production build on the Node version pinned in `.nvmrc`. The benchmark logs median runtimes without a timing threshold because shared runner performance can vary.
 
 When a pull request is merged into `main`, the workflow deploys the validated build to the existing `qlineage` Cloudflare Worker at `https://qlineage.app`. The deploy job serializes production releases and checks that the build is still the tip of `main` before promoting the new Worker version. Cloudflare continues to manage the existing domain and routes.
 

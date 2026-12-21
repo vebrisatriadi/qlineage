@@ -58,11 +58,34 @@ function maskDbtTemplate(sql: string) {
   return output;
 }
 
+const multipleStatementsError = 'Use one SQL statement at a time to build a lineage graph.';
+
+// The input has already had comments, literals and template blocks masked.
+function hasMultipleStatements(syntax: string) {
+  if (!syntax.includes(';')) return false;
+  let depth = 0;
+  let hasStatement = false;
+  let pastSeparator = false;
+  for (const char of syntax) {
+    if (depth === 0 && char === ';') {
+      pastSeparator = hasStatement;
+      continue;
+    }
+    if (/\s/.test(char)) continue;
+    if (pastSeparator) return true;
+    hasStatement = true;
+    if (char === '(' || char === '[') depth++;
+    if (char === ')' || char === ']') depth = Math.max(0, depth - 1);
+  }
+  return false;
+}
+
 export function validateSql(sql: string) {
   const errors: string[] = [];
   const cleaned = stripSqlComments(maskDbtTemplate(sql));
   const syntax = maskSqlQuotes(cleaned);
   if (!cleaned.trim()) return ['SQL cannot be empty.'];
+  if (hasMultipleStatements(syntax)) return [multipleStatementsError];
   if (!/\bselect\b/i.test(syntax)) errors.push('No SELECT statement was found.');
 
   let depth = 0, quote = '';
@@ -133,7 +156,7 @@ function topLevelSelectList(sql: string) {
       return statement.slice(selectEnd, index);
     }
   }
-  return selectEnd >= 0 ? statement.slice(selectEnd).replace(/;\s*$/, '') : '';
+  return selectEnd >= 0 ? statement.slice(selectEnd).replace(/(?:;\s*)+$/, '') : '';
 }
 
 function topLevelSetBranches(sql: string) {
@@ -183,10 +206,13 @@ function unqualifiedProjectionColumns(selectList: string) {
   splitSelectExpressions(selectList).forEach((expression) => {
     if (/^(?:(?:distinct|all)\s+)?\*(?:\s+(?:exclude|except|replace|rename|ilike)\b|\s*$)/i.test(expression)) { names.add('*'); return; }
     const withoutAlias = expression.replace(/\s+as\s+(?:[\w$-]+|"[^"]+"|`[^`]+`)\s*$/i, '');
-    const sanitized = withoutAlias.replace(/'(?:''|[^'])*'/g, ' ');
+    const sanitized = withoutAlias.replace(/'(?:''|[^'])*'/g, (literal) => ' '.repeat(literal.length));
+    const tokens = /\b(?:date|datetime|time|timestamp)_trunc\s*\(/i.test(sanitized) ? projectionTokens(withoutAlias) : [];
+    const datePartOffsets = new Set([...datePartTokenIndexes(tokens.map(([part]) => part))].map((index) => tokens[index].index));
     const token = /"(?:[^"]|"")+"|`[^`]+`|\b[A-Za-z_][\w$]*\b/g;
     let match: RegExpExecArray | null;
     while ((match = token.exec(sanitized))) {
+      if (datePartOffsets.has(match.index)) continue;
       const name = cleanName(match[0]);
       if (/^\s*\(/.test(sanitized.slice(token.lastIndex)) || keywords.has(name.toLowerCase())) continue;
       names.add(name);
@@ -203,6 +229,42 @@ const projectionKeywords = new Set([
 
 function projectionTokens(expression: string) {
   return [...expression.matchAll(/'(?:''|\\[\s\S]|[^'\\])*'|"(?:""|\\[\s\S]|[^"\\])*"|`(?:``|\\[\s\S]|[^`\\])*`|\b\d+(?:\.\d*)?(?:e[+-]?\d+)?\b|[A-Za-z_][\w$]*|::|=>|\S/gi)];
+}
+
+const datePart = /^(?:microsecond|millisecond|second|minute|hour|day|week|isoweek|month|quarter|year|isoyear)$/i;
+const weekday = /^(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)$/i;
+
+function datePartTokenIndexes(parts: string[]) {
+  const indexes = new Set<number>();
+  for (let index = 0; index < parts.length; index++) {
+    if (!/^(?:date|datetime|time|timestamp)_trunc$/i.test(parts[index])
+      || parts[index - 1] === '.' || parts[index + 1] !== '(') continue;
+
+    // BigQuery's truncation functions put the date part after the input value.
+    // A leading string is also used as the date part in other dialects.
+    if (parts[index + 2]?.startsWith("'") && parts[index + 3] === ',') continue;
+    let depth = 0;
+    for (let argument = index + 2; argument < parts.length; argument++) {
+      const token = parts[argument];
+      if (depth === 0 && token === ')') break;
+      if (depth === 0 && token === ',') {
+        const part = parts[argument + 1];
+        const next = parts[argument + 2];
+        if (datePart.test(part ?? '') && (next === ')' || next === ',')) {
+          indexes.add(argument + 1);
+        } else if (/^week$/i.test(part ?? '') && next === '('
+          && weekday.test(parts[argument + 3] ?? '') && parts[argument + 4] === ')'
+          && [')', ','].includes(parts[argument + 5])) {
+          indexes.add(argument + 1);
+          indexes.add(argument + 3);
+        }
+        break;
+      }
+      if (token === '(' || token === '[') depth++;
+      if (token === ')' || token === ']') depth--;
+    }
+  }
+  return indexes;
 }
 
 function isColumnIdentifier(token: string | undefined): token is string {
@@ -256,6 +318,7 @@ function readProjection(expression: string, index: number): ColumnProjection {
   }
 
   const inputs: ColumnProjection['inputs'] = [];
+  const dateParts = datePartTokenIndexes(parts);
   let issue: string | undefined;
   for (let cursor = 0; cursor < parts.length; cursor++) {
     const token = parts[cursor];
@@ -276,7 +339,7 @@ function readProjection(expression: string, index: number): ColumnProjection {
     if (token === '*' && (parts[cursor - 1] === '(' || parts[cursor - 1] === '.')) {
       issue = 'This expression depends on rows without naming an input column.';
     }
-    if (!isColumnIdentifier(token) || projectionKeywords.has(word)) continue;
+    if (!isColumnIdentifier(token) || dateParts.has(cursor) || projectionKeywords.has(word)) continue;
     if (/^(?:date|time|timestamp|n|e|b|x)$/.test(word) && parts[cursor + 1]?.startsWith("'")) continue;
 
     const path = [token];
@@ -299,8 +362,9 @@ function selectProjections(sql: string, columnAliases: string[] = []) {
     if (wildcardIndex >= 0 && index >= wildcardIndex) break;
     if (columns[index]) columns[index] = { ...columns[index], name: cleanName(alias), identifier: alias };
   }
-  if (branches.length > 1 || /^\s*(?:\(\s*)?with\b/i.test(stripSqlComments(sql))
-    || /;\s*\S/.test(maskSqlQuotes(stripSqlComments(sql)))) {
+  const statement = stripSqlComments(sql);
+  if (branches.length > 1 || /^\s*(?:\(\s*)?with\b/i.test(statement)
+    || (statement.includes(';') && hasMultipleStatements(maskSqlQuotes(maskDbtTemplate(statement))))) {
     for (const column of columns) {
       column.issue ??= 'Set operations, nested WITH clauses, and multiple statements need additional scope analysis.';
       column.inputs = [];
@@ -556,6 +620,9 @@ export function parseSql(sql: string): ParseResult {
   const projections = new Map<string, ProjectionScope>();
   const relationIssues: ParseResult['relationIssues'] = [];
   if (!sql.trim()) return { nodes: [], edges: [], projections, relationIssues, cteCount: 0, joinCount: 0, recursiveCount: 0 };
+  if (sql.includes(';') && hasMultipleStatements(maskSqlQuotes(stripSqlComments(maskDbtTemplate(sql))))) {
+    relationIssues.push({ nodeId: 'FINAL OUTPUT', reason: multipleStatementsError });
+  }
   const { ctes, finalSql } = extractCtes(sql);
   const declaredCtes = new Map(ctes.map((cte) => [cte.name, cte]));
   const unquotedCtes = new Map(ctes.filter((cte) => !cte.quoted).map((cte) => [cte.name.toLowerCase(), cte]));

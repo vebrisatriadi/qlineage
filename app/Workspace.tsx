@@ -6,9 +6,9 @@ import { SqlComparison } from './components/SqlComparison';
 import { NodeSearch } from './components/NodeSearch';
 import { ColumnInspector } from './components/ColumnInspector';
 import { QueryDialog, SchemaDialog } from './components/WorkspaceTools';
-import { traceColumn } from './lib/column-lineage';
+import { getImpactSourceColumns, traceColumn, traceColumnImpact } from './lib/column-lineage';
 import { exampleSql } from './lib/example-sql';
-import type { ColumnLineage } from './lib/column-lineage';
+import type { ColumnImpact, ColumnLineage } from './lib/column-lineage';
 import { frameGraph, traceDependencies } from './lib/graph';
 import type { GraphBounds } from './lib/graph';
 import { applyRelationSchema } from './lib/relation-schema';
@@ -66,8 +66,9 @@ type CanvasProps = {
   graphTools: React.ReactNode;
   themeControl: React.ReactNode;
   hasDraft: boolean;
+  graphIsStale: boolean;
   onTryExample?: () => void;
-  columnLineage: ColumnLineage | null;
+  columnTrace: ColumnLineage | ColumnImpact | null;
   onClearColumn: () => void;
 };
 
@@ -140,7 +141,7 @@ async function exportLineage(nodes: FlowNode[], edges: FlowEdge[], width: number
 const Canvas = memo(function Canvas({
   result, selected, onSelect, onInspectWithKeyboard, onHighlightInSql, multiSelected, setMultiSelected, matchingIds,
   initialLayout, viewportRequest, onLayoutChange, onExportWorkspace, onShare, graphTools, themeControl, hasDraft, onTryExample,
-  columnLineage, onClearColumn,
+  columnTrace, onClearColumn, graphIsStale,
 }: CanvasProps) {
   const [viewport, setViewport] = useState(() =>
     initialLayout && initialLayout.viewport.zoom > 0 ? initialLayout.viewport : defaultViewport());
@@ -265,14 +266,15 @@ const Canvas = memo(function Canvas({
     });
     return incoming;
   }, [result.edges]);
-  const traceActive = !columnLineage && impactTrace && Boolean(selected);
+  const traceActive = !columnTrace && impactTrace && Boolean(selected);
+  const tracingDownstream = Boolean(columnTrace && 'affected' in columnTrace);
   const { upstreamTrace, downstreamTrace, tracedNodes } = useMemo(() => {
     if (!traceActive) return { upstreamTrace: new Set<string>(), downstreamTrace: new Set<string>(), tracedNodes: new Set<string>() };
     const upstreamTrace = traceDependencies(result.edges, selected, 'upstream');
     const downstreamTrace = traceDependencies(result.edges, selected, 'downstream');
     return { upstreamTrace, downstreamTrace, tracedNodes: new Set([...upstreamTrace, ...downstreamTrace]) };
   }, [result.edges, selected, traceActive]);
-  const matches = (id: string) => Boolean(columnLineage) || !matchingIds || matchingIds.has(id);
+  const matches = (id: string) => Boolean(columnTrace) || !matchingIds || matchingIds.has(id);
   const scheduleViewport = useCallback((next: GraphViewport) => {
     viewportRef.current = next;
     if (viewportFrame.current !== null) return;
@@ -520,6 +522,9 @@ const Canvas = memo(function Canvas({
         {themeControl}
       </div>
     </div>
+    <div role="status">
+      {graphIsStale && <p className="graph-status"><strong>Graph out of date.</strong> Choose Visualize to apply your SQL edits.</p>}
+    </div>
     {result.relationIssues.length > 0 && <details className="lineage-warning">
       <summary><strong>Partial lineage</strong><span>Some SQL dependencies could not be mapped.</span></summary>
       <ul>{result.relationIssues.map(({ nodeId, reason }) => (
@@ -528,9 +533,9 @@ const Canvas = memo(function Canvas({
     </details>}
     <div className="canvas" ref={canvasRef} onWheel={zoomWithWheel} onMouseDown={startDrag} onMouseMove={moveDrag} onMouseUp={endDrag} onMouseLeave={endDrag} onTouchStart={(event) => { const touch = event.touches[0]; if (touch && !(event.target as HTMLElement).closest('.flow-node,button')) { activeFraming.current = null; drag.current = { x: touch.clientX, y: touch.clientY, ox: viewportRef.current.offset.x, oy: viewportRef.current.offset.y, moved: false }; } }} onTouchMove={(event) => { const touch = event.touches[0]; if (touch && drag.current) { if (!drag.current.moved && Math.hypot(touch.clientX - drag.current.x, touch.clientY - drag.current.y) > 3) drag.current.moved = true; scheduleViewport({ ...viewportRef.current, offset: { x: drag.current.ox + touch.clientX - drag.current.x, y: drag.current.oy + touch.clientY - drag.current.y } }); } }} onTouchEnd={endDrag}>
       <div className="canvas-grid" aria-hidden="true" />
-      {columnLineage && (
+      {columnTrace && (
         <div className="column-trace-control">
-          <span>Tracing <code title={columnLineage.name}>{columnLineage.name}</code></span>
+          <span>{tracingDownstream ? 'Downstream impact of ' : 'Tracing '}<code title={columnTrace.name}>{columnTrace.name}</code></span>
           <button type="button" onClick={onClearColumn}>Clear</button>
         </div>
       )}
@@ -560,9 +565,9 @@ const Canvas = memo(function Canvas({
 
                const isActive = selected === edge.from || selected === edge.to || hoveredEdge === edge.id
                  || multiSelected.has(edge.from) || multiSelected.has(edge.to);
-               const columnPath = columnLineage?.edgeIds.has(edge.id);
+               const columnPath = columnTrace?.edgeIds.has(edge.id);
                const relationPath = traceActive && tracedNodes.has(edge.from) && tracedNodes.has(edge.to);
-               const muted = (columnLineage && !columnPath) || (traceActive && !relationPath);
+               const muted = (columnTrace && !columnPath) || (traceActive && !relationPath);
                const recursive = edge.kind === 'recursive';
                const x1 = from.x + 226, y1 = from.y + 54, x2 = to.x, y2 = to.y + 54;
                const bend = Math.max(60, (x2 - x1) * .5);
@@ -588,12 +593,13 @@ const Canvas = memo(function Canvas({
           const joinCount = incoming.filter((edge) => !['from', 'filter', 'recursive'].includes(edge.kind)).length;
           const columnHint = node.columns ? `${node.columns} columns` : node.kind === 'source'
             ? 'Source relation' : node.kind === 'subquery' ? 'Nested SELECT' : 'Referenced model';
-          const tracedColumns = [...(columnLineage?.columnsByNode.get(node.id) ?? [])].join(' · ');
-          const muted = (columnLineage && !tracedColumns) || (traceActive && !tracedNodes.has(node.id));
+          const tracedColumns = [...(columnTrace?.columnsByNode.get(node.id) ?? [])].join(' · ');
+          const muted = (columnTrace && !tracedColumns) || (traceActive && !tracedNodes.has(node.id));
           let traceDirection = '';
           if (node.id === selected) traceDirection = 'is-impact-focus';
           else if (upstreamTrace.has(node.id) && downstreamTrace.has(node.id)) traceDirection = 'is-impact-both';
-          else if (tracedColumns || upstreamTrace.has(node.id)) traceDirection = 'is-impact-upstream';
+          else if (tracedColumns) traceDirection = tracingDownstream ? 'is-impact-downstream' : 'is-impact-upstream';
+          else if (upstreamTrace.has(node.id)) traceDirection = 'is-impact-upstream';
           else if (downstreamTrace.has(node.id)) traceDirection = 'is-impact-downstream';
 
           return (
@@ -691,7 +697,8 @@ export default function Workspace() {
   const [visualizeCount, setVisualizeCount] = useState(0);
   const [multiSelected, setMultiSelected] = useState<Set<string>>(new Set());
   const [query, setQuery] = useState('');
-  const [selectedColumn, setSelectedColumn] = useState<number | null>(null);
+  const [selectedColumn, setSelectedColumn] = useState<number | string | null>(null);
+  const [columnDirection, setColumnDirection] = useState<'upstream' | 'downstream'>('upstream');
   const [viewportRequest, setViewportRequest] = useState<ViewportRequest | null>(null);
   const [notice, setNotice] = useState('');
   const [validationErrors, setValidationErrors] = useState<string[]>([]);
@@ -732,10 +739,17 @@ export default function Workspace() {
     [normalizedQuery, searchResults]);
   const selectedNode = useMemo(() => result.nodes.find((node) => node.id === selected), [result.nodes, selected]);
   const selectedRelationIssue = result.relationIssues.find(({ nodeId }) => nodeId === selected);
-  const columnLineage = useMemo(() => selectedColumn === null ? null : traceColumn(result, selected, selectedColumn),
-    [result, selected, selectedColumn]);
+  const isSource = selectedNode?.kind === 'source' || selectedNode?.kind === 'model';
+  const impactSourceColumns = useMemo(() => isSource ? getImpactSourceColumns(result, selected) : [], [isSource, result, selected]);
+  const columnLineage = useMemo(() => typeof selectedColumn === 'number' && columnDirection === 'upstream'
+    ? traceColumn(result, selected, selectedColumn) : null, [columnDirection, result, selected, selectedColumn]);
+  const columnImpact = useMemo(() => selectedColumn !== null && columnDirection === 'downstream'
+    ? traceColumnImpact(result, selected, selectedColumn) : null, [columnDirection, result, selected, selectedColumn]);
   const clearColumn = useCallback(() => setSelectedColumn(null), []);
-  const selectColumn = (index: number) => setSelectedColumn((current) => current === index ? null : index);
+  const selectColumn = (column: number | string) => {
+    setColumnDirection(typeof column === 'string' ? 'downstream' : 'upstream');
+    setSelectedColumn((current) => current === column ? null : column);
+  };
   const groupNodes = useMemo(() => Array.from(multiSelected).map(id => result.nodes.find(n => n.id === id)).filter(Boolean) as FlowNode[], [multiSelected, result.nodes]);
   const { incoming, outgoing } = useMemo(() => ({ incoming: result.edges.filter((edge) => edge.to === selectedNode?.id), outgoing: result.edges.filter((edge) => edge.from === selectedNode?.id) }), [result.edges, selectedNode?.id]);
   const handleSelectNode = useCallback((id: string) => {
@@ -1038,8 +1052,9 @@ export default function Workspace() {
         initialLayout={workspaceLayout}
         viewportRequest={viewportRequest}
         hasDraft={Boolean(sql.trim())}
+        graphIsStale={Boolean(parsedSql) && sql !== parsedSql}
         onTryExample={tryExample}
-        columnLineage={columnLineage}
+        columnTrace={columnLineage ?? columnImpact}
         onClearColumn={clearColumn}
         onLayoutChange={updateWorkspaceLayout}
         onExportWorkspace={() => {
@@ -1062,7 +1077,9 @@ export default function Workspace() {
             <div className="inspector-head"><div><span className={`type-chip ${selectedNode.isRecursive ? 'recursive' : selectedNode.kind}`}>{selectedNode.isRecursive ? '↻ RECURSIVE CTE' : kindLabel[selectedNode.kind]}</span><h2 id="inspector-heading" tabIndex={-1}>{breakableIdentifier(selectedNode.label)}</h2></div><div className="inspector-actions"><button className="inspector-jump-button" onClick={() => jumpToSql(selectedNode)} title="Jump to this node in the SQL editor">SQL</button><button className="sidebar-icon-button" onClick={hideInspector} aria-label="Hide inspector" title="Hide inspector"><span aria-hidden="true">⇥</span></button></div></div>
             {selectedRelationIssue ? <div className="health-card health-recursive"><span className="health-icon" aria-hidden="true">!</span><div><strong>Partial lineage</strong><small>{selectedRelationIssue.reason}</small></div></div>
               : <div className={`health-card ${selectedNode.isRecursive ? 'health-recursive' : ''}`}><span className="health-icon">{selectedNode.isRecursive ? '↻' : '✓'}</span><div><strong>{selectedNode.isRecursive ? 'Recursive CTE detected' : 'Parsed successfully'}</strong><small>{selectedNode.isRecursive ? 'This CTE references itself via UNION ALL' : 'No circular dependencies found'}</small></div></div>}
-            <ColumnInspector node={selectedNode} selectedIndex={selectedColumn} lineage={columnLineage} onSelect={selectColumn} onViewGraph={() => { setShowInspector(false); setViewportRequest({ kind: 'fit' }); }} />
+            <ColumnInspector node={selectedNode} sourceColumns={impactSourceColumns} selectedColumn={selectedColumn}
+              direction={columnDirection} lineage={columnLineage} impact={columnImpact} onSelect={selectColumn}
+              onDirectionChange={setColumnDirection} onViewGraph={() => { setShowInspector(false); setViewportRequest({ kind: 'fit' }); }} />
             <section className="inspect-section"><div className="section-title"><h3>OVERVIEW</h3></div><dl><div><dt>Type</dt><dd className={selectedNode.isRecursive ? 'recursive-type-value' : ''}>{selectedNode.isRecursive ? 'Recursive CTE' : kindLabel[selectedNode.kind]}</dd></div><div><dt>Columns</dt><dd>{selectedNode.columns || '—'}</dd></div><div><dt>Upstream</dt><dd>{incoming.filter(e => e.kind !== 'recursive').length}</dd></div><div><dt>Downstream</dt><dd>{outgoing.length}</dd></div>{selectedNode.isRecursive && <div><dt>Pattern</dt><dd className="recursive-type-value">Anchor + Recursive</dd></div>}</dl></section>
             <UpstreamDependencies edges={incoming} nodes={result.nodes} onSelect={(id) => { handleSelectNode(id); setMultiSelected(new Set([id])); }} />
             {incoming.some((edge) => edge.condition) && <section className="inspect-section join-section"><div className="section-title"><h3>JOIN CONDITIONS</h3><span>{incoming.filter((edge) => edge.condition).length}</span></div>{incoming.filter((edge) => edge.condition).slice(0, 3).map((edge) => <div className="join-code" key={edge.id}><span>{edge.kind} join</span>{edge.joinColumns?.length ? <div className="join-columns">{edge.joinColumns.map((column) => <b key={column}>⋈ {column}</b>)}</div> : null}<code>{edge.condition}</code></div>)}</section>}

@@ -37,8 +37,17 @@ jobs:
       - name: Lint
         run: npm run lint
 
-      - name: Test SQL parser
+      - name: Run unit tests
         run: npm test
+
+      - name: Measure lineage performance
+        run: npm run bench:lineage
+
+      - name: Install Chromium for browser tests
+        run: npx playwright install --with-deps --only-shell chromium
+
+      - name: Test workspace in Chromium
+        run: npm run test:e2e
 
       - name: Build
         run: npm run build
