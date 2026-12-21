@@ -41,7 +41,7 @@ export const articles: Record<GuideTopic, GuideArticle> = {
           <ol>
             <li>Open the <Link href="/app" prefetch={false}>QLineage workspace</Link> and paste the example below, or select <strong>Try an example</strong> in an empty workspace.</li>
             <li>Choose <strong>Visualize</strong>, then <strong>Fit</strong> to frame the graph. Each sales table feeds its own CTE, and both CTEs feed FINAL OUTPUT.</li>
-            <li>Select <code>paid_orders</code> and turn on <strong>Trace</strong> to highlight its upstream input and downstream consumer. Select <strong>SQL</strong> in the inspector to jump to the definition.</li>
+            <li>Select <code>paid_orders</code> and choose <strong>Trace dependencies</strong> in the inspector to highlight its upstream input and downstream consumer. Select <strong>SQL</strong> to jump to the definition.</li>
             <li>Select FINAL OUTPUT, then <code>net_revenue</code> under <strong>Final output columns</strong> to see the columns used in the calculation.</li>
           </ol>
           <SqlExample title="Paid orders and refunds by customer" sql={exampleSql} />
@@ -103,7 +103,7 @@ export const articles: Record<GuideTopic, GuideArticle> = {
         title: 'Follow a chain of CTEs',
         content: <>
           <SqlExample title="Filter and aggregate paid orders" sql={cteExample} />
-          <p>Visualize the query and read from <code>sales.orders</code> to <code>paid_orders</code>, then <code>customer_totals</code> and FINAL OUTPUT. The first CTE filters rows. The second groups them and projects <code>total_paid</code>. Select the second CTE and turn on <strong>Trace</strong> to highlight that dependency chain.</p>
+          <p>Visualize the query and read from <code>sales.orders</code> to <code>paid_orders</code>, then <code>customer_totals</code> and FINAL OUTPUT. The first CTE filters rows. The second groups them and projects <code>total_paid</code>. Select the second CTE and choose <strong>Trace dependencies</strong> to highlight that dependency chain.</p>
           <p>CTEs have statement scope. Give each CTE a distinct name and use <code>name AS (...)</code>. A source table referenced by a CTE still appears as its own upstream node.</p>
         </>,
       },
@@ -288,7 +288,7 @@ export const articles: Record<GuideTopic, GuideArticle> = {
         title: 'Back up or restore a workspace',
         content: <>
           <ol>
-            <li>Choose <strong>Backup</strong> above the graph to download the current query’s JSON snapshot, including its schema.</li>
+            <li>Open the <strong>⋯</strong> menu above the graph and choose <strong>Download workspace backup</strong> to save the current query’s JSON snapshot, including its schema.</li>
             <li>To restore it, open the query you want to replace, then choose <strong>Import file</strong> in the SQL editor and select the JSON file. You can also create a blank query before importing to keep both versions.</li>
             <li>For a new query from a file, import a <code>.sql</code> file instead.</li>
           </ol>
@@ -299,8 +299,8 @@ export const articles: Record<GuideTopic, GuideArticle> = {
         id: 'export-and-share',
         title: 'What can I export or share?',
         content: <>
-          <p>Choose <strong>Export</strong> to save the graph as SVG, PNG, or JPG. SVG works well for scalable diagrams, while PNG and JPG are images for documents and reviews. Check the exported labels for sensitive identifiers before sharing.</p>
-          <p>Choose <strong>Share QLineage</strong> in the <strong>Export</strong> menu to share the public landing page link. To share editable SQL and graph positions, send a JSON backup through your team’s approved channel.</p>
+          <p>Open the <strong>⋯</strong> menu to export the graph as SVG, PNG, or JPG. SVG works well for scalable diagrams, while PNG and JPG are images for documents and reviews. Check the exported labels for sensitive identifiers before sharing.</p>
+          <p>Choose <strong>Share QLineage</strong> in the same menu to share the public landing page link. To share editable SQL and graph positions, send a JSON backup through your team’s approved channel.</p>
         </>,
       },
     ],

@@ -53,8 +53,7 @@ type CanvasProps = {
   result: ParseResult;
   selected: string;
   onSelect: (id: string) => void;
-  onInspectWithKeyboard: (id: string) => void;
-  onHighlightInSql: (node: FlowNode) => void;
+  onInspect: (id: string, moveFocus: boolean) => void;
   multiSelected: Set<string>;
   setMultiSelected: React.Dispatch<React.SetStateAction<Set<string>>>;
   matchingIds: ReadonlySet<string> | null;
@@ -64,12 +63,14 @@ type CanvasProps = {
   onExportWorkspace: () => void;
   onShare: () => void;
   graphTools: React.ReactNode;
-  themeControl: React.ReactNode;
+  darkMode: boolean;
+  onToggleTheme: () => void;
   hasDraft: boolean;
   graphIsStale: boolean;
   onTryExample?: () => void;
   columnTrace: ColumnLineage | ColumnImpact | null;
-  onClearColumn: () => void;
+  relationTrace: boolean;
+  onClearTrace: () => void;
 };
 
 function escapeXml(value: string) {
@@ -139,9 +140,9 @@ async function exportLineage(nodes: FlowNode[], edges: FlowEdge[], width: number
 }
 
 const Canvas = memo(function Canvas({
-  result, selected, onSelect, onInspectWithKeyboard, onHighlightInSql, multiSelected, setMultiSelected, matchingIds,
-  initialLayout, viewportRequest, onLayoutChange, onExportWorkspace, onShare, graphTools, themeControl, hasDraft, onTryExample,
-  columnTrace, onClearColumn, graphIsStale,
+  result, selected, onSelect, onInspect, multiSelected, setMultiSelected, matchingIds,
+  initialLayout, viewportRequest, onLayoutChange, onExportWorkspace, onShare, graphTools, darkMode, onToggleTheme, hasDraft, onTryExample,
+  columnTrace, relationTrace, onClearTrace, graphIsStale,
 }: CanvasProps) {
   const [viewport, setViewport] = useState(() =>
     initialLayout && initialLayout.viewport.zoom > 0 ? initialLayout.viewport : defaultViewport());
@@ -149,13 +150,16 @@ const Canvas = memo(function Canvas({
   const canvasRef = useRef<HTMLDivElement>(null);
   const activeFraming = useRef<ViewportRequest | null>(null);
   const [showLegend, setShowLegend] = useState(false);
-  const [showExportMenu, setShowExportMenu] = useState(false);
-  const exportButton = useRef<HTMLButtonElement>(null);
-  const closeExportMenu = () => {
-    setShowExportMenu(false);
-    exportButton.current?.focus();
+  const [showActions, setShowActions] = useState(false);
+  const actionsButton = useRef<HTMLButtonElement>(null);
+  const closeActions = () => {
+    setShowActions(false);
+    actionsButton.current?.focus();
   };
-  const [impactTrace, setImpactTrace] = useState(false);
+  const closeLegend = () => {
+    setShowLegend(false);
+    actionsButton.current?.focus();
+  };
   const [hoveredEdge, setHoveredEdge] = useState<string | null>(null);
   const [nodePositions, setNodePositions] = useState<Record<string, { x: number; y: number }>>(() => initialLayout?.nodePositions || {});
   const nodePositionsRef = useRef(nodePositions);
@@ -257,16 +261,7 @@ const Canvas = memo(function Canvas({
   const positionedNodes = useMemo(() => result.nodes.map((node) => ({ ...node, ...(nodePositions[node.id] || {}) })), [result.nodes, nodePositions]);
   const map = useMemo(() => new Map(positionedNodes.map((node) => [node.id, node])), [positionedNodes]);
   const { maxX, maxY } = useMemo(() => positionedNodes.reduce((bounds, node) => ({ maxX: Math.max(bounds.maxX, node.x + 260), maxY: Math.max(bounds.maxY, node.y + 140) }), { maxX: 1100, maxY: 680 }), [positionedNodes]);
-  const incomingByNode = useMemo(() => {
-    const incoming = new Map<string, FlowEdge[]>();
-    result.edges.forEach((edge) => {
-      const list = incoming.get(edge.to);
-      if (list) list.push(edge);
-      else incoming.set(edge.to, [edge]);
-    });
-    return incoming;
-  }, [result.edges]);
-  const traceActive = !columnTrace && impactTrace && Boolean(selected);
+  const traceActive = !columnTrace && relationTrace && Boolean(selected);
   const tracingDownstream = Boolean(columnTrace && 'affected' in columnTrace);
   const { upstreamTrace, downstreamTrace, tracedNodes } = useMemo(() => {
     if (!traceActive) return { upstreamTrace: new Set<string>(), downstreamTrace: new Set<string>(), tracedNodes: new Set<string>() };
@@ -351,10 +346,6 @@ const Canvas = memo(function Canvas({
     const canvas = canvasRef.current;
     if (canvas) zoomAround(multiplier, canvas.clientWidth / 2, canvas.clientHeight / 2);
   };
-  const resetView = () => {
-    activeFraming.current = null;
-    scheduleViewport(defaultViewport(window.innerWidth));
-  };
   useEffect(() => () => {
     if (viewportFrame.current !== null) cancelAnimationFrame(viewportFrame.current);
     if (nodeFrame.current !== null) cancelAnimationFrame(nodeFrame.current);
@@ -378,8 +369,8 @@ const Canvas = memo(function Canvas({
     }
   };
   const startNodeDrag = (event: ReactMouseEvent<HTMLButtonElement>, node: FlowNode) => {
+    if (event.metaKey || event.ctrlKey) return;
     event.preventDefault(); event.stopPropagation();
-    activeFraming.current = null;
     nodeDrag.current = { id: node.id, x: node.x, y: node.y, pointerX: event.clientX, pointerY: event.clientY };
     justDraggedNode.current = false;
     dragStartPositions.current = { ...nodePositionsRef.current };
@@ -410,6 +401,7 @@ const Canvas = memo(function Canvas({
       const dx = (event.clientX - active.pointerX) / zoom;
       const dy = (event.clientY - active.pointerY) / zoom;
       if (!justDraggedNode.current && Math.hypot(event.clientX - active.pointerX, event.clientY - active.pointerY) > 3) {
+        activeFraming.current = null;
         justDraggedNode.current = true;
       }
       if (groupDragOrigins.current) {
@@ -490,36 +482,39 @@ const Canvas = memo(function Canvas({
     <div className="canvas-toolbar">
       <div className="canvas-tools">{graphTools}</div>
       <div className="canvas-toolbar-actions">
-        <div className="canvas-history-actions">
-          <button className="history-button" onClick={handleUndo} disabled={undoStack.length === 0} title="Undo node move (Ctrl+Z / Cmd+Z)" aria-label="Undo node move"><span aria-hidden="true">↺</span> Undo</button>
-          <button className="history-button" onClick={handleRedo} disabled={redoStack.length === 0} title="Redo node move (Ctrl+Y / Cmd+Shift+Z)" aria-label="Redo node move"><span aria-hidden="true">↻</span> Redo</button>
-          <button className={`history-button impact-button ${traceActive ? 'active' : ''}`} onClick={() => { onClearColumn(); setImpactTrace(!traceActive); }} disabled={!selected} title={selected ? 'Highlight every upstream and downstream dependency' : 'Select one node to trace its impact'} aria-pressed={traceActive}><span aria-hidden="true">◎</span> Trace</button>
-          <button className="history-button backup-button" onClick={onExportWorkspace} title="Download this workspace as a JSON backup" aria-label="Download workspace backup"><span aria-hidden="true">↓</span> Backup</button>
-        </div>
+        <button type="button" className="history-button fit-button" onClick={fitToView} aria-label="Fit to view" disabled={!positionedNodes.length}>Fit</button>
         <div
-          className="export-actions"
+          className="workspace-actions"
           onKeyDown={(event) => {
-            if (showExportMenu && event.key === 'Escape') closeExportMenu();
+            if (showActions && event.key === 'Escape') closeActions();
           }}
           onBlur={(event) => {
-            if (!event.currentTarget.contains(event.relatedTarget)) setShowExportMenu(false);
+            if (!event.currentTarget.contains(event.relatedTarget)) setShowActions(false);
           }}
         >
-          <button ref={exportButton} type="button" className="export-button" onClick={() => setShowExportMenu((open) => !open)} aria-expanded={showExportMenu} aria-controls="export-formats">Export <b aria-hidden="true">⌄</b></button>
-          <div className="export-menu" id="export-formats" hidden={!showExportMenu}>
-            {(['svg', 'png', 'jpg'] as const).map((format) => (
-              <button key={format} type="button" onClick={() => {
-                closeExportMenu();
-                void exportLineage(positionedNodes, result.edges, maxX, maxY, format);
-              }}>{format.toUpperCase()}</button>
-            ))}
-            <button type="button" onClick={() => {
-              closeExportMenu();
-              onShare();
-            }}>Share QLineage</button>
+          <button ref={actionsButton} type="button" className="sidebar-icon-button" aria-label="More workspace actions" title="More workspace actions"
+            onClick={() => setShowActions((open) => !open)} aria-expanded={showActions} aria-controls="workspace-actions">⋯</button>
+          <div className="workspace-actions-panel" id="workspace-actions" hidden={!showActions}>
+            {(undoStack.length > 0 || redoStack.length > 0) && <div className="workspace-action-group">
+              <button type="button" onClick={() => { handleUndo(); closeActions(); }} disabled={!undoStack.length}>Undo node move</button>
+              <button type="button" onClick={() => { handleRedo(); closeActions(); }} disabled={!redoStack.length}>Redo node move</button>
+            </div>}
+            <div className="workspace-action-group">
+              {(['svg', 'png', 'jpg'] as const).map((format) => (
+                <button key={format} type="button" disabled={!positionedNodes.length} onClick={() => {
+                  closeActions();
+                  void exportLineage(positionedNodes, result.edges, maxX, maxY, format);
+                }}>Export {format.toUpperCase()}</button>
+              ))}
+              <button type="button" onClick={() => { onExportWorkspace(); closeActions(); }}>Download workspace backup</button>
+            </div>
+            <div className="workspace-action-group">
+              <button type="button" onClick={() => { onToggleTheme(); closeActions(); }}>{darkMode ? 'Switch to light mode' : 'Switch to dark mode'}</button>
+              <button type="button" onClick={() => { closeActions(); setShowLegend(true); focusWorkspaceControl('close-graph-legend'); }}>Graph legend</button>
+              <button type="button" onClick={() => { closeActions(); onShare(); }}>Share QLineage</button>
+            </div>
           </div>
         </div>
-        {themeControl}
       </div>
     </div>
     <div role="status">
@@ -533,10 +528,11 @@ const Canvas = memo(function Canvas({
     </details>}
     <div className="canvas" ref={canvasRef} onWheel={zoomWithWheel} onMouseDown={startDrag} onMouseMove={moveDrag} onMouseUp={endDrag} onMouseLeave={endDrag} onTouchStart={(event) => { const touch = event.touches[0]; if (touch && !(event.target as HTMLElement).closest('.flow-node,button')) { activeFraming.current = null; drag.current = { x: touch.clientX, y: touch.clientY, ox: viewportRef.current.offset.x, oy: viewportRef.current.offset.y, moved: false }; } }} onTouchMove={(event) => { const touch = event.touches[0]; if (touch && drag.current) { if (!drag.current.moved && Math.hypot(touch.clientX - drag.current.x, touch.clientY - drag.current.y) > 3) drag.current.moved = true; scheduleViewport({ ...viewportRef.current, offset: { x: drag.current.ox + touch.clientX - drag.current.x, y: drag.current.oy + touch.clientY - drag.current.y } }); } }} onTouchEnd={endDrag}>
       <div className="canvas-grid" aria-hidden="true" />
-      {columnTrace && (
+      {(columnTrace || traceActive) && (
         <div className="column-trace-control">
-          <span>{tracingDownstream ? 'Downstream impact of ' : 'Tracing '}<code title={columnTrace.name}>{columnTrace.name}</code></span>
-          <button type="button" onClick={onClearColumn}>Clear</button>
+          <span>{columnTrace ? (tracingDownstream ? 'Downstream impact of ' : 'Tracing ') : 'Tracing dependencies of '}
+            <code>{columnTrace?.name ?? map.get(selected)?.label}</code></span>
+          <button type="button" onClick={() => { onClearTrace(); focusWorkspaceControl('lineage-graph'); }}>Clear</button>
         </div>
       )}
       {!positionedNodes.length && (
@@ -550,8 +546,8 @@ const Canvas = memo(function Canvas({
           </div>
         </div>
       )}
-      {showLegend && <aside className="legend-popover">
-        <div className="legend-popover-head"><strong>Graph legend</strong><button onClick={() => setShowLegend(false)} aria-label="Close legend">×</button></div>
+      {showLegend && <aside className="legend-popover" aria-label="Graph legend" onKeyDown={(event) => { if (event.key === 'Escape') closeLegend(); }}>
+        <div className="legend-popover-head"><strong>Graph legend</strong><button id="close-graph-legend" onClick={closeLegend} aria-label="Close legend">×</button></div>
          <div className="legend-section"><span className="legend-label">NODES</span><div><span><i className="dot source" />Source</span><span><i className="dot model" />dbt model</span><span><i className="dot cte" />CTE</span><span><i className="dot recursive" />Recursive CTE</span><span><i className="dot subquery" />Subquery</span></div></div>
          <div className="legend-section"><span className="legend-label">RELATIONSHIPS</span><div><span><i className="line-sample line-from" />FROM</span><span><i className="line-sample line-filter" />FILTER SUBQUERY</span><span><i className="line-sample line-left" />LEFT JOIN</span><span><i className="line-sample line-inner" />INNER JOIN</span><span><i className="line-sample line-cross" />CROSS JOIN</span><span><i className="line-sample line-recursive" />RECURSIVE</span></div></div>
        </aside>}
@@ -589,10 +585,6 @@ const Canvas = memo(function Canvas({
          </svg>
         {marquee && <div className="marquee-selection" style={{ left: Math.min(marquee.x1, marquee.x2), top: Math.min(marquee.y1, marquee.y2), width: Math.abs(marquee.x2 - marquee.x1), height: Math.abs(marquee.y2 - marquee.y1) }} />}
         {positionedNodes.map((node) => {
-          const incoming = incomingByNode.get(node.id) ?? [];
-          const joinCount = incoming.filter((edge) => !['from', 'filter', 'recursive'].includes(edge.kind)).length;
-          const columnHint = node.columns ? `${node.columns} columns` : node.kind === 'source'
-            ? 'Source relation' : node.kind === 'subquery' ? 'Nested SELECT' : 'Referenced model';
           const tracedColumns = [...(columnTrace?.columnsByNode.get(node.id) ?? [])].join(' · ');
           const muted = (columnTrace && !tracedColumns) || (traceActive && !tracedNodes.has(node.id));
           let traceDirection = '';
@@ -628,21 +620,14 @@ const Canvas = memo(function Canvas({
                   });
                 } else {
                   setMultiSelected(new Set([node.id]));
-                  if (event.detail === 0) onInspectWithKeyboard(node.id);
-                  else {
-                    onSelect(node.id);
-                    onHighlightInSql(node);
-                  }
+                  onInspect(node.id, event.detail === 0);
                 }
               }}
             >
               <span className="node-top"><i aria-hidden="true" className={`node-icon ${node.isRecursive ? 'recursive' : node.kind}`}>{node.isRecursive ? '↻' : node.kind === 'output' ? '✓' : node.kind === 'cte' ? 'C' : node.kind === 'subquery' ? 'S' : '▦'}</i><span>{node.isRecursive ? 'Recursive CTE' : kindLabel[node.kind]}</span></span>
               <strong title={node.label}>{node.label}</strong>
-              <span className="node-meta">{columnHint}{joinCount > 0 && <em>{joinCount} joins</em>}</span>
-              {tracedColumns ? (
+              {tracedColumns && (
                 <span className="node-join-fields node-traced-columns" title={tracedColumns}>{tracedColumns}</span>
-              ) : (
-                node.joinFields.length > 0 && <span className="node-join-fields" title={node.joinFields.join(' · ')}>⋈ {node.joinFields.slice(0, 2).join(' · ')}{node.joinFields.length > 2 ? ` +${node.joinFields.length - 2}` : ''}</span>
               )}
               <i className="port port-in" /><i className="port port-out" />
             </button>
@@ -653,10 +638,7 @@ const Canvas = memo(function Canvas({
         <button onClick={() => zoomAroundCenter(1.15)} aria-label="Zoom in" disabled={!positionedNodes.length}>+</button>
         <span>{viewport.zoom < .01 ? '<1%' : Math.round(viewport.zoom * 100) + '%'}</span>
         <button onClick={() => zoomAroundCenter(1 / 1.15)} aria-label="Zoom out" disabled={!positionedNodes.length}>−</button>
-        <button className="fit-button" onClick={fitToView} aria-label="Fit to view" title="Fit to view" disabled={!positionedNodes.length}>Fit</button>
-        <button onClick={resetView} aria-label="Reset view" title="Reset view" disabled={!positionedNodes.length}>⌖</button>
       </div>
-      <button className={`legend-corner-button ${showLegend ? 'active' : ''}`} onClick={() => setShowLegend((open) => !open)} aria-expanded={showLegend} aria-label="Toggle graph legend">Legend <span>{showLegend ? '×' : '?'}</span></button>
     </div>
   </section>;
 });
@@ -676,18 +658,17 @@ function ColumnPreview({ fields }: { fields: FlowNode['fields'] }) {
 
 const UpstreamDependencies = memo(function UpstreamDependencies({ edges, nodes, onSelect }: { edges: FlowEdge[]; nodes: FlowNode[]; onSelect: (id: string) => void }) {
   const nodeById = useMemo(() => new Map(nodes.map((node) => [node.id, node])), [nodes]);
-  const nonRecursiveEdges = useMemo(() => edges.filter((e) => e.kind !== 'recursive'), [edges]);
   return <section className="inspect-section upstream-section">
-    <div className="section-title"><h3>UPSTREAM COLUMNS</h3><span>{nonRecursiveEdges.length}</span></div>
+    <div className="section-title"><h3>UPSTREAM COLUMNS</h3><span>{edges.length}</span></div>
     <div className="dependency-list">
-      {nonRecursiveEdges.length ? nonRecursiveEdges.map((edge) => {
+      {edges.map((edge) => {
         const node = nodeById.get(edge.from);
         if (!node) return null;
         return <div className="dependency-card" key={edge.id}>
-          <button onClick={() => onSelect(edge.from)}><i className={`mini-icon ${node.isRecursive ? 'recursive' : node.kind}`}>↳</i><span><strong>{node.label}</strong><small>{edge.kind === 'from' ? 'Direct source' : edge.kind === 'filter' ? 'Filter subquery' : `${edge.kind.toUpperCase()} JOIN`}</small>{edge.joinColumns?.length ? <em className="dependency-join-fields">⋈ {edge.joinColumns.join(' · ')}</em> : null}</span><b>›</b></button>
+          <button onClick={() => onSelect(edge.from)}><i className={`mini-icon ${node.isRecursive ? 'recursive' : node.kind}`}>↳</i><span><strong>{node.label}</strong><small>{edge.kind === 'from' ? 'Direct source' : edge.kind === 'filter' ? 'Filter subquery' : `${edge.kind.toUpperCase()} JOIN`}</small></span><b>›</b></button>
           <ColumnPreview fields={node.fields} />
         </div>;
-      }) : <p className="empty-state">This is an origin node.</p>}
+      })}
     </div>
   </section>;
 });
@@ -699,6 +680,7 @@ export default function Workspace() {
   const [query, setQuery] = useState('');
   const [selectedColumn, setSelectedColumn] = useState<number | string | null>(null);
   const [columnDirection, setColumnDirection] = useState<'upstream' | 'downstream'>('upstream');
+  const [relationTrace, setRelationTrace] = useState(false);
   const [viewportRequest, setViewportRequest] = useState<ViewportRequest | null>(null);
   const [notice, setNotice] = useState('');
   const [validationErrors, setValidationErrors] = useState<string[]>([]);
@@ -745,25 +727,31 @@ export default function Workspace() {
     ? traceColumn(result, selected, selectedColumn) : null, [columnDirection, result, selected, selectedColumn]);
   const columnImpact = useMemo(() => selectedColumn !== null && columnDirection === 'downstream'
     ? traceColumnImpact(result, selected, selectedColumn) : null, [columnDirection, result, selected, selectedColumn]);
-  const clearColumn = useCallback(() => setSelectedColumn(null), []);
+  const clearTrace = useCallback(() => {
+    setSelectedColumn(null);
+    setRelationTrace(false);
+  }, []);
   const selectColumn = (column: number | string) => {
+    setRelationTrace(false);
     setColumnDirection(typeof column === 'string' ? 'downstream' : 'upstream');
     setSelectedColumn((current) => current === column ? null : column);
   };
   const groupNodes = useMemo(() => Array.from(multiSelected).map(id => result.nodes.find(n => n.id === id)).filter(Boolean) as FlowNode[], [multiSelected, result.nodes]);
-  const { incoming, outgoing } = useMemo(() => ({ incoming: result.edges.filter((edge) => edge.to === selectedNode?.id), outgoing: result.edges.filter((edge) => edge.from === selectedNode?.id) }), [result.edges, selectedNode?.id]);
+  const incoming = useMemo(() => result.edges.filter((edge) => edge.to === selectedNode?.id && edge.kind !== 'recursive'), [result.edges, selectedNode?.id]);
+  const joins = incoming.filter((edge) => edge.condition && edge.kind !== 'filter');
   const handleSelectNode = useCallback((id: string) => {
     setViewportRequest(null);
-    setSelectedColumn(null);
+    clearTrace();
     setSelected(id);
-  }, []);
+  }, [clearTrace]);
+  const inspectNode = useCallback((id: string, moveFocus: boolean) => {
+    handleSelectNode(id);
+    if (window.matchMedia('(max-width: 860px)').matches) setShowEditor(false);
+    setShowInspector(true);
+    if (moveFocus) focusWorkspaceControl('inspector-heading');
+  }, [handleSelectNode]);
   const selectSearchResult = (node: FlowNode) => {
-    if (window.matchMedia('(max-width: 860px)').matches) {
-      setShowEditor(false);
-      setShowInspector(false);
-    }
-    setSelected(node.id);
-    setSelectedColumn(null);
+    inspectNode(node.id, true);
     setMultiSelected(new Set([node.id]));
     setQuery('');
     setViewportRequest({ kind: 'center', nodeId: node.id });
@@ -772,10 +760,10 @@ export default function Workspace() {
     setWorkspaceLayout(layout);
   }, []);
   useEffect(() => {
-    if (viewportRequest) return;
-    const frame = window.requestAnimationFrame(() => setShowInspector(Boolean(selected || multiSelected.size)));
+    if (selected) return;
+    const frame = window.requestAnimationFrame(() => setShowInspector(multiSelected.size > 0));
     return () => window.cancelAnimationFrame(frame);
-  }, [selected, multiSelected.size, viewportRequest]);
+  }, [selected, multiSelected.size]);
   useEffect(() => {
     const frame = window.requestAnimationFrame(() => {
       const savedTheme = window.localStorage.getItem('qlineage-theme');
@@ -792,14 +780,14 @@ export default function Workspace() {
     setWorkspaceLayout(snapshot.layout);
     setValidationErrors([]);
     setViewportRequest(null);
-    setSelectedColumn(null);
+    clearTrace();
     setJumpRequest(null);
     setQuery('');
     setMultiSelected(new Set());
     setVisualizeCount((count) => count + 1);
-    setSelected(snapshot.parsedSql ? 'FINAL OUTPUT' : '');
-    setShowInspector(Boolean(snapshot.parsedSql));
-  }, []);
+    setSelected('');
+    setShowInspector(false);
+  }, [clearTrace]);
   const markDraftSaved = useCallback((snapshot: WorkspaceSnapshot) => {
     saveAttempt.current++;
     lastWorkspaceStamp.current = Math.max(lastWorkspaceStamp.current, snapshot.savedAt);
@@ -923,19 +911,19 @@ export default function Workspace() {
 
     setWorkspaceLayout(null);
     setParsedSql(value);
-    setSelectedColumn(null);
+    clearTrace();
     setVisualizeCount((count) => count + 1);
-    setSelected('FINAL OUTPUT');
+    setSelected('');
     setMultiSelected(new Set());
     setQuery('');
-    setViewportRequest(isExample ? { kind: 'fit' } : null);
+    setViewportRequest({ kind: 'fit' });
     const compactLayout = window.matchMedia('(max-width: 860px)').matches;
     if (compactLayout) setShowEditor(false);
-    setShowInspector(!isExample);
+    setShowInspector(false);
     if (isExample) setSql(value);
-    if (isExample || compactLayout) focusWorkspaceControl(isExample ? 'lineage-graph' : 'inspector-heading');
-    setNotice('Lineage rebuilt');
-  }, []);
+    if (isExample || compactLayout) focusWorkspaceControl('lineage-graph');
+    setNotice('');
+  }, [clearTrace]);
   const visualize = useCallback(() => visualizeSql(sql), [sql, visualizeSql]);
   const tryExample = workspaceLoaded && !sql.trim() && !result.nodes.length
     ? () => visualizeSql(exampleSql, true)
@@ -969,16 +957,20 @@ export default function Workspace() {
         const errors = validateSql(text);
         setValidationErrors(errors);
         if (!errors.length) {
-          setViewportRequest(null);
-          setSelectedColumn(null);
+          setViewportRequest({ kind: 'fit' });
+          clearTrace();
           setJumpRequest(null);
           setQuery('');
           setMultiSelected(new Set());
           setWorkspaceLayout(null);
           setParsedSql(text);
           setVisualizeCount((count) => count + 1);
-          setSelected('FINAL OUTPUT');
-          setShowInspector(true);
+          setSelected('');
+          setShowInspector(false);
+          if (window.matchMedia('(max-width: 860px)').matches) {
+            setShowEditor(false);
+            focusWorkspaceControl('lineage-graph');
+          }
         }
         message = errors.length ? `${file.name}: SQL needs attention` : `${file.name} loaded`;
       }
@@ -995,18 +987,16 @@ export default function Workspace() {
     setShowEditor(true);
     if (window.matchMedia('(max-width: 860px)').matches) setShowInspector(false);
   };
-  const inspectWithKeyboard = useCallback((id: string) => {
-    handleSelectNode(id);
-    setShowEditor((open) => open && !window.matchMedia('(max-width: 860px)').matches);
-    setShowInspector(true);
-    focusWorkspaceControl('inspector-heading');
-  }, [handleSelectNode]);
-
   const hideInspector = () => {
     handleSelectNode('');
     setMultiSelected(new Set());
     setShowInspector(false);
-    focusWorkspaceControl('open-inspector');
+    focusWorkspaceControl('lineage-graph');
+  };
+  const viewGraph = () => {
+    setShowInspector(false);
+    setViewportRequest({ kind: 'fit' });
+    focusWorkspaceControl('lineage-graph');
   };
   const openEditor = () => {
     setShowEditor(true);
@@ -1044,8 +1034,7 @@ export default function Workspace() {
         result={result}
         selected={selectedNode?.id || ''}
         onSelect={handleSelectNode}
-        onInspectWithKeyboard={inspectWithKeyboard}
-        onHighlightInSql={jumpToSql}
+        onInspect={inspectNode}
         multiSelected={multiSelected}
         setMultiSelected={setMultiSelected}
         matchingIds={matchingIds}
@@ -1055,7 +1044,8 @@ export default function Workspace() {
         graphIsStale={Boolean(parsedSql) && sql !== parsedSql}
         onTryExample={tryExample}
         columnTrace={columnLineage ?? columnImpact}
-        onClearColumn={clearColumn}
+        relationTrace={relationTrace}
+        onClearTrace={clearTrace}
         onLayoutChange={updateWorkspaceLayout}
         onExportWorkspace={() => {
           downloadWorkspaceBackup({ ...draft, savedAt: Date.now() });
@@ -1065,25 +1055,41 @@ export default function Workspace() {
         onShare={() => void shareWorkspace()}
         graphTools={<>
           {!showEditor && <button type="button" className="sidebar-icon-button" id="open-editor" onClick={openEditor} aria-label="Show SQL editor" title="Show SQL editor"><span aria-hidden="true">⇥</span></button>}
-          {!showInspector && <button type="button" className="sidebar-icon-button" id="open-inspector" onClick={openInspector} aria-label="Show inspector" title="Show inspector"><span aria-hidden="true">⇤</span></button>}
+          {!showInspector && (selected || multiSelected.size > 0) && <button type="button" className="sidebar-icon-button" onClick={openInspector} aria-label="Show inspector" title="Show inspector"><span aria-hidden="true">⇤</span></button>}
           <NodeSearch query={query} results={searchResults} disabled={!result.nodes.length} onChange={setQuery} onSelect={selectSearchResult} />
         </>}
-        themeControl={<button type="button" className="theme-toggle" onClick={toggleDarkMode} aria-label="Dark mode" title={darkMode ? 'Light mode' : 'Dark mode'} aria-pressed={darkMode}><span aria-hidden="true">{darkMode ? '☀' : '☾'}</span></button>}
+        darkMode={darkMode}
+        onToggleTheme={toggleDarkMode}
       />
       {showInspector && <div className="sidebar-resizer right" style={{ right: rightWidth - 3 }} onMouseDown={() => setResizing('right')} aria-hidden="true" />}
       {showInspector && <aside className="inspector-panel" aria-label="Node inspector">
         {selectedNode ? (
           <>
             <div className="inspector-head"><div><span className={`type-chip ${selectedNode.isRecursive ? 'recursive' : selectedNode.kind}`}>{selectedNode.isRecursive ? '↻ RECURSIVE CTE' : kindLabel[selectedNode.kind]}</span><h2 id="inspector-heading" tabIndex={-1}>{breakableIdentifier(selectedNode.label)}</h2></div><div className="inspector-actions"><button className="inspector-jump-button" onClick={() => jumpToSql(selectedNode)} title="Jump to this node in the SQL editor">SQL</button><button className="sidebar-icon-button" onClick={hideInspector} aria-label="Hide inspector" title="Hide inspector"><span aria-hidden="true">⇥</span></button></div></div>
-            {selectedRelationIssue ? <div className="health-card health-recursive"><span className="health-icon" aria-hidden="true">!</span><div><strong>Partial lineage</strong><small>{selectedRelationIssue.reason}</small></div></div>
-              : <div className={`health-card ${selectedNode.isRecursive ? 'health-recursive' : ''}`}><span className="health-icon">{selectedNode.isRecursive ? '↻' : '✓'}</span><div><strong>{selectedNode.isRecursive ? 'Recursive CTE detected' : 'Parsed successfully'}</strong><small>{selectedNode.isRecursive ? 'This CTE references itself via UNION ALL' : 'No circular dependencies found'}</small></div></div>}
+            {selectedRelationIssue && <p className="graph-status inspector-warning"><strong>Partial lineage.</strong> {selectedRelationIssue.reason}</p>}
             <ColumnInspector node={selectedNode} sourceColumns={impactSourceColumns} selectedColumn={selectedColumn}
               direction={columnDirection} lineage={columnLineage} impact={columnImpact} onSelect={selectColumn}
-              onDirectionChange={setColumnDirection} onViewGraph={() => { setShowInspector(false); setViewportRequest({ kind: 'fit' }); }} />
-            <section className="inspect-section"><div className="section-title"><h3>OVERVIEW</h3></div><dl><div><dt>Type</dt><dd className={selectedNode.isRecursive ? 'recursive-type-value' : ''}>{selectedNode.isRecursive ? 'Recursive CTE' : kindLabel[selectedNode.kind]}</dd></div><div><dt>Columns</dt><dd>{selectedNode.columns || '—'}</dd></div><div><dt>Upstream</dt><dd>{incoming.filter(e => e.kind !== 'recursive').length}</dd></div><div><dt>Downstream</dt><dd>{outgoing.length}</dd></div>{selectedNode.isRecursive && <div><dt>Pattern</dt><dd className="recursive-type-value">Anchor + Recursive</dd></div>}</dl></section>
-            <UpstreamDependencies edges={incoming} nodes={result.nodes} onSelect={(id) => { handleSelectNode(id); setMultiSelected(new Set([id])); }} />
-            {incoming.some((edge) => edge.condition) && <section className="inspect-section join-section"><div className="section-title"><h3>JOIN CONDITIONS</h3><span>{incoming.filter((edge) => edge.condition).length}</span></div>{incoming.filter((edge) => edge.condition).slice(0, 3).map((edge) => <div className="join-code" key={edge.id}><span>{edge.kind} join</span>{edge.joinColumns?.length ? <div className="join-columns">{edge.joinColumns.map((column) => <b key={column}>⋈ {column}</b>)}</div> : null}<code>{edge.condition}</code></div>)}</section>}
-            {selectedNode.sql && <section className="inspect-section sql-preview"><div className="section-title"><h3>SQL PREVIEW</h3><button onClick={() => navigator.clipboard?.writeText(selectedNode.sql)}>Copy</button></div><pre tabIndex={0}>{selectedNode.sql}</pre></section>}
+              onDirectionChange={setColumnDirection} onViewGraph={viewGraph} />
+            <div className="inspect-section">
+              <button type="button" className={`history-button impact-button ${relationTrace ? 'active' : ''}`}
+                aria-pressed={relationTrace} title="Highlight upstream and downstream relations"
+                onClick={() => {
+                  setSelectedColumn(null);
+                  setRelationTrace(!relationTrace);
+                  if (!relationTrace && window.matchMedia('(max-width: 860px)').matches) viewGraph();
+                }}>Trace dependencies</button>
+            </div>
+            {incoming.length > 0 && <details key={selectedNode.id} className="inspector-details">
+              <summary>Details</summary>
+              <UpstreamDependencies edges={incoming} nodes={result.nodes} onSelect={(id) => { inspectNode(id, true); setMultiSelected(new Set([id])); }} />
+              {joins.length > 0 && <section className="inspect-section join-section">
+                <div className="section-title"><h3>JOIN CONDITIONS</h3><span>{joins.length}</span></div>
+                {joins.map((edge) => <div className="join-code" key={edge.id}>
+                  <span>{edge.kind} join</span>
+                  <code>{edge.condition}</code>
+                </div>)}
+              </section>}
+            </details>}
           </>
         ) : multiSelected.size > 0 ? (
           <>
@@ -1106,10 +1112,7 @@ export default function Workspace() {
               </div>
             </section>
           </>
-        ) : (
-          <div className="inspector-head"><div><span className="type-chip">NODE</span><h2 id="inspector-heading" tabIndex={-1}>No node</h2></div><div className="inspector-actions"><button className="sidebar-icon-button" onClick={hideInspector} aria-label="Hide inspector" title="Hide inspector"><span aria-hidden="true">⇥</span></button></div></div>
-        )}
-        <footer className="inspector-footer"><span><i />{result.cteCount} CTEs</span>{result.recursiveCount > 0 && <span><i className="recursive" />{result.recursiveCount} recursive</span>}<span><i />{result.joinCount} joins</span><span><i />{result.nodes.filter((n) => n.kind === 'source' || n.kind === 'model').length} sources</span></footer>
+        ) : null}
       </aside>}
     </main>
     {showComparison && <SqlComparison currentSql={sql} schema={schema} onClose={() => setShowComparison(false)} />}

@@ -52,6 +52,8 @@ test('shows sources for a date-truncated output in the column inspector', async 
   );
   await visualize.click();
   const inspector = page.getByRole('complementary', { name: 'Node inspector' });
+  await expect(inspector).toHaveCount(0);
+  await page.getByRole('region', { name: 'SQL lineage graph' }).getByRole('button', { name: /FINAL OUTPUT/ }).click();
   await inspector.getByRole('button', { name: 'month_start', exact: true }).click();
   await expect(inspector.getByText('orders.order_date', { exact: true })).toBeVisible();
   await expect(inspector.getByText('orders.MONTH', { exact: true })).toHaveCount(0);
@@ -120,4 +122,39 @@ test('shows downstream impact from a source and switches column direction on a C
   await inspector.getByRole('button', { name: 'Downstream', exact: true }).click();
   await expect(inspector.getByText('FINAL OUTPUT.revenue', { exact: true })).toBeVisible();
   await expect(graph.getByText('Downstream impact of net_amount', { exact: true })).toBeVisible();
+});
+
+test('keeps inspector details and workspace actions available on demand', async ({ page }) => {
+  await page.goto('/app');
+  const visualize = page.getByRole('button', { name: 'Visualize', exact: true });
+  await expect(visualize).toBeEnabled();
+  await page.getByRole('textbox', { name: 'SQL editor' }).fill('SELECT o.id FROM orders o JOIN customers c ON o.customer_id = c.id');
+  await visualize.click();
+
+  const graph = page.getByRole('region', { name: 'SQL lineage graph' });
+  const inspector = page.getByRole('complementary', { name: 'Node inspector' });
+  const more = graph.getByRole('button', { name: 'More workspace actions' });
+  await expect(inspector).toHaveCount(0);
+  await expect(graph.getByRole('button', { name: 'Export SVG' })).toBeHidden();
+  await more.click();
+  await expect(graph.getByRole('button', { name: 'Undo node move' })).toHaveCount(0);
+  const download = page.waitForEvent('download');
+  await graph.getByRole('button', { name: 'Export SVG' }).click();
+  expect((await download).suggestedFilename()).toMatch(/\.svg$/);
+
+  await more.click();
+  await graph.getByRole('button', { name: 'Graph legend' }).click();
+  const close = graph.getByRole('button', { name: 'Close legend' });
+  await expect(close).toBeFocused();
+  await close.press('Escape');
+  await expect(more).toBeFocused();
+
+  await graph.getByRole('button', { name: /FINAL OUTPUT/ }).click();
+  await expect(inspector.getByRole('heading', { name: 'Final output columns' })).toBeVisible();
+  await expect(inspector.getByText(/overview|sql preview|parsed successfully/i)).toHaveCount(0);
+  await expect(inspector.getByRole('heading', { name: 'Join conditions' })).toBeHidden();
+  await inspector.getByText('Details', { exact: true }).click();
+  await expect(inspector.getByText('o.customer_id = c.id', { exact: true })).toBeVisible();
+  await inspector.getByRole('button', { name: 'Trace dependencies' }).click();
+  await expect(graph.getByText('Tracing dependencies of FINAL OUTPUT')).toBeVisible();
 });
