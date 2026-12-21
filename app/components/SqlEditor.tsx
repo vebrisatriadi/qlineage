@@ -8,9 +8,11 @@ import { foldService, HighlightStyle, syntaxHighlighting } from '@codemirror/lan
 import { tags } from '@lezer/highlight';
 import { EditorView } from '@codemirror/view';
 import type { FlowNode } from '../lib/lineage-types';
+import { findSqlRelationRange } from '../lib/sql-parser';
 
+type SqlNode = Pick<FlowNode, 'kind' | 'label' | 'sql' | 'sqlIdentifier'>;
 export type SqlJumpRequest = {
-  node: Pick<FlowNode, 'kind' | 'label' | 'sql'>;
+  node: SqlNode;
   focusEditor: boolean;
 };
 
@@ -35,7 +37,8 @@ const lightTheme = EditorView.theme({
   '.cm-gutters': { backgroundColor: '#f5f7f4', color: '#9aa39d', borderRight: '1px solid #ebeeeb', paddingTop: '0', fontFamily: 'var(--font-geist-mono), SFMono-Regular, Consolas, monospace', fontSize: '12px', lineHeight: '21px' },
   '.cm-lineNumbers .cm-gutterElement': { minWidth: '34px', padding: '0 8px 0 6px', lineHeight: '21px', textAlign: 'right' },
   '.cm-line': { lineHeight: '21px' },
-  '.cm-activeLine, .cm-activeLineGutter': { backgroundColor: '#eff5f0' },
+  '.cm-activeLine': { backgroundColor: 'rgba(165, 192, 173, .14)' },
+  '.cm-activeLineGutter': { backgroundColor: '#eff5f0' },
   '.cm-selectionBackground': { backgroundColor: '#cde2d4 !important' },
   '&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground': { backgroundColor: '#cde2d4 !important' },
   '.cm-content ::selection': { backgroundColor: '#cde2d4 !important' },
@@ -48,7 +51,8 @@ const darkTheme = EditorView.theme({
   '.cm-content': { caretColor: '#d7f1df' },
   '.cm-cursor, .cm-dropCursor': { borderLeftColor: '#d7f1df' },
   '.cm-gutters': { backgroundColor: '#151e18', color: '#829087', borderRightColor: '#29362e' },
-  '.cm-activeLine, .cm-activeLineGutter': { backgroundColor: '#1d2921' },
+  '.cm-activeLine': { backgroundColor: 'rgba(107, 151, 121, .14)' },
+  '.cm-activeLineGutter': { backgroundColor: '#1d2921' },
   '.cm-selectionBackground, &.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground': { backgroundColor: '#42664f !important' },
   '.cm-matchingBracket': { backgroundColor: '#31543e', outlineColor: '#71a283' },
 }, { dark: true });
@@ -126,7 +130,11 @@ const sqlFoldExtension = foldService.of((state, lineStart, lineEnd) => {
 
 const extensions = [sqlLanguage(), sqlFoldExtension, lightTheme, EditorView.contentAttributes.of({ 'aria-label': 'SQL editor' })];
 
-function findNodeRange(sql: string, node: Pick<FlowNode, 'kind' | 'label' | 'sql'>) {
+function findNodeRange(sql: string, node: SqlNode) {
+  if (node.kind === 'cte' || (node.kind === 'source' && node.sqlIdentifier)) {
+    return findSqlRelationRange(sql, node.kind, node.sqlIdentifier ?? node.label);
+  }
+
   if (node.kind === 'output') {
     const selects = [...sql.matchAll(/\bselect\b/gi)];
     const match = selects.at(-1);
@@ -139,15 +147,8 @@ function findNodeRange(sql: string, node: Pick<FlowNode, 'kind' | 'label' | 'sql
   }
 
   const escapedLabel = node.label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const definition = node.kind === 'cte'
-    ? new RegExp('(?:["`])?' + escapedLabel + '(?:["`])?\\s+as\\s*\\(', 'i').exec(sql)
-    : new RegExp(escapedLabel, 'i').exec(sql);
-  if (!definition || definition.index === undefined) return null;
-  if (node.kind !== 'cte') return { from: definition.index, to: definition.index + definition[0].length };
-
-  const open = definition.index + definition[0].lastIndexOf('(');
-  const close = matchingParen(sql, open);
-  return { from: definition.index, to: close > open ? close + 1 : definition.index + definition[0].length };
+  const definition = new RegExp(escapedLabel, 'i').exec(sql);
+  return definition ? { from: definition.index, to: definition.index + definition[0].length } : null;
 }
 
 export function SqlEditor({ value, darkMode, ready, workspaceTools, validationErrors, sqlWarnings, onChange, onUpload, onVisualize, onCompare, onHide, jumpTo }: SqlEditorProps) {

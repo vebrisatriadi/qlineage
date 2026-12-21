@@ -175,9 +175,10 @@
 .theme-dark .edge.is-traced{stroke:#80bf95}
 .theme-dark .editor-panel,.theme-dark .editor-footer,.theme-dark .inspector-panel{background:#151d18;border-color:var(--line)}
 .theme-dark .panel-head,.theme-dark .inspector-head,.theme-dark .inspect-section,.theme-dark .editor-footer{border-color:#29362e}
-.theme-dark .code-wrap,.theme-dark .code-wrap .cm-editor,.theme-dark .code-wrap .cm-scroller,.theme-dark .code-wrap .cm-content{background:#111813!important;color:#cad6ce!important}
+/* CodeMirror draws the selection behind the SQL text layer. */
+.theme-dark .code-wrap,.theme-dark .code-wrap .cm-editor,.theme-dark .code-wrap .cm-scroller{background:#111813!important;color:#cad6ce!important}
+.theme-dark .code-wrap .cm-activeLineGutter{background:#1d2921!important}
 .theme-dark .code-wrap .cm-gutters{background:#151e18!important;color:#718077!important;border-color:#29362e!important}
-.theme-dark .code-wrap .cm-activeLine,.theme-dark .code-wrap .cm-activeLineGutter{background:#1d2921!important}
 .code-wrap .cm-editor,.code-wrap .cm-content,.code-wrap .cm-gutters{font-family:var(--font-geist-mono),SFMono-Regular,Consolas,monospace!important;font-variant-ligatures:contextual}
 .code-wrap .cm-selectionLayer .cm-selectionBackground,.code-wrap .cm-content ::selection{background:#cde2d4!important;color:#20372a!important}
 .theme-dark .code-wrap .cm-selectionLayer .cm-selectionBackground,.theme-dark .code-wrap .cm-content ::selection{background:#42664f!important;color:#f0f7f2!important}

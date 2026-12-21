@@ -1,5 +1,5 @@
 import type { ColumnInfo, ColumnProjection, FlowEdge, FlowNode, JoinKind, NodeKind, ParseResult, ProjectionScope } from './lineage-types';
-import { joinPredicate, sqlTokens } from './sql-syntax.ts';
+import { identifierParts, joinPredicate, qualifiedMatch, sameIdentifier, sqlTokens } from './sql-syntax.ts';
 
 function cleanName(value: string) { return value.replace(/["'`]/g, '').trim(); }
 
@@ -375,10 +375,11 @@ function selectProjections(sql: string, columnAliases: string[] = []) {
 }
 
 function extractCtes(sql: string) {
-  const cleaned = stripSqlComments(sql.replace(/\{%-?[\s\S]*?-?%\}/g, ' ').replace(/\{\{\s*config[\s\S]*?\}\}/gi, ' '));
+  const cleaned = stripSqlComments(sql.replace(/\{%-?[\s\S]*?-?%\}|\{\{\s*config[\s\S]*?\}\}/gi,
+    (template) => template.replace(/[^\r\n]/g, ' ')));
   const syntax = maskSqlQuotes(cleaned);
   const withIndex = syntax.search(/\bwith\b/i);
-  const ctes: { name: string; identifier: string; quoted: boolean; body: string; start: number; columnAliases: string[] }[] = [];
+  const ctes: { name: string; identifier: string; quoted: boolean; body: string; start: number; end: number; columnAliases: string[] }[] = [];
   if (withIndex < 0) return { ctes, finalSql: cleaned };
   let cursor = withIndex + 4;
   const recursive = cleaned.slice(cursor).match(/^\s*recursive\b/i);
@@ -396,7 +397,7 @@ function extractCtes(sql: string) {
       if (char === ')') depth--;
     }
     const columnAliases = match[2] ? splitSelectExpressions(match[2]) : [];
-    ctes.push({ name, identifier: match[1], quoted: isQuotedIdentifier(match[1]), body: cleaned.slice(open + 1, i - 1).trim(), start: cursor, columnAliases });
+    ctes.push({ name, identifier: match[1], quoted: isQuotedIdentifier(match[1]), body: cleaned.slice(open + 1, i - 1).trim(), start: cursor, end: i, columnAliases });
     cursor = i;
     if (!cleaned.slice(cursor).match(/^\s*,/)) break;
   }
@@ -437,6 +438,26 @@ function relationOperators(sql: string) {
     previous = token.kind === 'code' ? word : '';
   }
   return operators;
+}
+
+const relationPattern = /\s*(@[^\s,;)]+|(?:`[^`]+`|"(?:[^"]|"")+"|[\w$-]+)(?:\.(?:`[^`]+`|"(?:[^"]|"")+"|[\w$-]+))*)(?:\s+(?:as\s+)?(?!(?:at|before|changes|for|tablesample|on|using|natural|left|right|full|inner|outer|semi|anti|cross|join|where|group|order|having|qualify|window|limit|union|intersect|except|offset|fetch)\b)(`[^`]+`|"(?:[^"]|"")+"|[\w$-]+))?/iy;
+
+export function findSqlRelationRange(sql: string, kind: 'cte' | 'source', identifier: string) {
+  if (kind === 'cte') {
+    const match = extractCtes(sql).ctes.find((cte) => sameIdentifier(cte.identifier, identifier));
+    return match ? { from: match.start, to: match.end } : null;
+  }
+
+  // Mask comments without moving the offsets in the editor document.
+  const cleaned = stripSqlComments(sql);
+  for (const { end } of relationOperators(cleaned)) {
+    relationPattern.lastIndex = end;
+    const match = relationPattern.exec(cleaned);
+    if (!match || !qualifiedMatch(identifier, identifierParts(match[1]))) continue;
+    const from = end + match[0].indexOf(match[1]);
+    return { from, to: from + match[1].length };
+  }
+  return null;
 }
 
 function maskSubqueries(sql: string, createId: () => string) {
@@ -563,7 +584,6 @@ function references(sql: string, subqueries = new Map<string, { label: string; s
     dbt.set(token, { name, kind: isSource ? 'source' : 'model' });
     return token;
   });
-  const relationPattern = /\s*(@[^\s,;)]+|(?:`[^`]+`|"(?:[^"]|"")+"|[\w$-]+)(?:\.(?:`[^`]+`|"(?:[^"]|"")+"|[\w$-]+))*)(?:\s+(?:as\s+)?(?!(?:at|before|changes|for|tablesample|on|using|natural|left|right|full|inner|outer|semi|anti|cross|join|where|group|order|having|qualify|window|limit|union|intersect|except|offset|fetch)\b)(`[^`]+`|"(?:[^"]|"")+"|[\w$-]+))?/iy;
   const outerRefs = new Set<RelationReference>();
   const issues = new Set<string>();
   for (const { end, operator, depth } of relationOperators(normalized)) {
