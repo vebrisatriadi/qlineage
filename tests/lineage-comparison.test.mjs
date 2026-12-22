@@ -2,6 +2,15 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { compareSqlVersions } from '../app/lib/lineage-comparison.ts';
 
+test('uses the selected dialect when tracing both sides of a comparison', () => {
+  const baseline = 'WITH c AS (SELECT grain, date_a AS month FROM orders) SELECT DATE_TRUNC(grain, month) AS bucket FROM c';
+  const revised = baseline.replace('date_a', 'date_b');
+  const postgres = compareSqlVersions(baseline, revised, {}, 'postgresql');
+  const bigquery = compareSqlVersions(baseline, revised, {}, 'bigquery');
+  assert.deepEqual(postgres.comparison.affectedOutputs.map(({ label }) => label), ['bucket']);
+  assert.deepEqual(bigquery.comparison.affectedOutputs, []);
+});
+
 function compare(baselineSql, nextSql) {
   const result = compareSqlVersions(baselineSql, nextSql);
   assert.deepEqual(result.baselineErrors, []);

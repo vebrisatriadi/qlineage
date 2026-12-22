@@ -4,10 +4,13 @@ import { useEffect, useRef, useState } from 'react';
 import { compareSqlVersions } from '../lib/lineage-comparison';
 import type { AffectedOutput, ChangeType, LineageChange } from '../lib/lineage-comparison';
 import type { RelationSchema } from '../lib/relation-schema';
+import { sqlDialectLabels } from '../lib/sql-dialect';
+import type { SqlDialect } from '../lib/sql-dialect';
 
 type SqlComparisonProps = {
   currentSql: string;
   schema: RelationSchema;
+  dialect: SqlDialect;
   onClose: () => void;
 };
 
@@ -86,7 +89,7 @@ function OutputImpacts({ impacts }: { impacts: AffectedOutput[] }) {
   </section>;
 }
 
-export function SqlComparison({ currentSql, schema, onClose }: SqlComparisonProps) {
+export function SqlComparison({ currentSql, schema, dialect, onClose }: SqlComparisonProps) {
   const dialog = useRef<HTMLDialogElement>(null);
   const baselineEditor = useRef<HTMLTextAreaElement>(null);
   const nextEditor = useRef<HTMLTextAreaElement>(null);
@@ -103,7 +106,7 @@ export function SqlComparison({ currentSql, schema, onClose }: SqlComparisonProp
   }, []);
 
   function runComparison() {
-    const result = compareSqlVersions(baselineSql, nextSql, schema);
+    const result = compareSqlVersions(baselineSql, nextSql, schema, dialect);
     setAttempt(result);
     if (result.baselineErrors.length) baselineEditor.current?.focus();
     else if (result.nextErrors.length) nextEditor.current?.focus();
@@ -127,7 +130,7 @@ export function SqlComparison({ currentSql, schema, onClose }: SqlComparisonProp
         <header className="comparison-header">
           <div>
             <h2 id="comparison-title">Compare SQL versions</h2>
-            <p>Review changes to filters, joins, and output columns before replacing a query.</p>
+            <p>Analyzing both versions as {sqlDialectLabels[dialect]}.</p>
           </div>
           <button className="sidebar-icon-button" type="button" onClick={onClose} aria-label="Close SQL comparison">×</button>
         </header>

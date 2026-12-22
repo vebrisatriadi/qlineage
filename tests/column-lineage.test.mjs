@@ -163,6 +163,42 @@ test('traces date truncation inputs without treating date parts as source column
   }
 });
 
+test('interprets date parts and quoted values using the selected SQL dialect', () => {
+  const sql = 'SELECT DATE_TRUNC(grain, month) AS bucket, "orders.literal" AS label FROM orders';
+  const bigquery = parseSql(sql, 'bigquery');
+  assert.deepEqual(traceColumn(bigquery, outputId, 0).sources, [{ relation: 'orders', column: 'grain' }]);
+  assert.deepEqual(traceColumn(bigquery, outputId, 1).sources, []);
+  assert.deepEqual(bigquery.nodes.find(({ id }) => id === 'orders').fields, [{ name: 'grain' }]);
+
+  const postgresql = parseSql('SELECT DATE_TRUNC(grain, month) AS bucket, "label" FROM orders', 'postgresql');
+  assert.deepEqual(traceColumn(postgresql, outputId, 0).sources.map(({ column }) => column), ['grain', 'month']);
+  assert.deepEqual(traceColumn(postgresql, outputId, 1).sources, [{ relation: 'orders', column: 'label' }]);
+
+  const snowflake = parseSql('SELECT DATEADD(month, duration, start_date) AS end_date, DATE_TRUNC(quarter, month) AS bucket FROM orders', 'snowflake');
+  assert.deepEqual(traceColumn(snowflake, outputId, 0).sources.map(({ column }) => column), ['duration', 'start_date']);
+  assert.deepEqual(traceColumn(snowflake, outputId, 1).sources.map(({ column }) => column), ['month']);
+});
+
+test('traces date arithmetic and interval functions in Redshift, Databricks and ClickHouse', () => {
+  const examples = [
+    ['redshift', 'SELECT DATEADD(m, billing_periods, created_at) AS result FROM orders', 'orders', ['billing_periods', 'created_at']],
+    ['databricks', 'SELECT TIMESTAMPDIFF(MINUTE, `created at`, `closed at`) AS result FROM `service`.`tickets`',
+      'service.tickets', ['created at', 'closed at']],
+    ['clickhouse', 'SELECT toStartOfInterval(event_at, INTERVAL 15 MINUTE) AS result FROM events', 'events', ['event_at']],
+  ];
+  for (const [dialect, sql, relation, columns] of examples) {
+    const result = parseSql(sql, dialect);
+    const trace = traceColumn(result, outputId, 0);
+    assert.deepEqual(trace.sources, columns.map((column) => ({ relation, column })), dialect);
+    assert.deepEqual(trace.unresolved, [], dialect);
+    assert.deepEqual(result.nodes.find(({ id }) => id === relation).fields.map(({ name }) => name), columns, dialect);
+  }
+
+  const unsupported = traceColumn(parseSql('SELECT event_at + INTERVAL duration MINUTE AS result FROM events', 'clickhouse'), outputId, 0);
+  assert.deepEqual(unsupported.sources, []);
+  assert.equal(unsupported.unresolved.length, 1);
+});
+
 test('distinguishes a dbt model from a CTE with the same name', () => {
   const result = parseSql(`WITH orders AS (SELECT amount FROM {{ ref('orders') }}) SELECT amount FROM orders`);
   const trace = traceColumn(result, outputId, 0);

@@ -59,6 +59,56 @@ test('shows sources for a date-truncated output in the column inspector', async 
   await expect(inspector.getByText('orders.MONTH', { exact: true })).toHaveCount(0);
 });
 
+test('changes column lineage with the dialect and saves the mode for Compare and reload', async ({ page }) => {
+  await page.goto('/app');
+  const dialect = page.getByRole('combobox', { name: 'SQL dialect' });
+  const visualize = page.getByRole('button', { name: 'Visualize', exact: true });
+  const graph = page.getByRole('region', { name: 'SQL lineage graph' });
+  const inspector = page.getByRole('complementary', { name: 'Node inspector' });
+  const outputColumn = inspector.getByRole('button', { name: 'month_start', exact: true });
+
+  await expect(dialect).toBeEnabled();
+  await expect(dialect).toHaveValue('generic');
+  await dialect.selectOption('bigquery');
+  await page.getByRole('textbox', { name: 'SQL editor' }).fill('SELECT DATE_TRUNC(grain, month) AS month_start FROM orders');
+  await visualize.click();
+  await graph.getByRole('button', { name: /FINAL OUTPUT/ }).click();
+  await outputColumn.click();
+  await expect(inspector.getByText('orders.grain', { exact: true })).toBeVisible();
+  await expect(inspector.getByText('orders.month', { exact: true })).toHaveCount(0);
+
+  await dialect.selectOption('postgresql');
+  await outputColumn.click();
+  await expect(inspector.getByText('orders.month', { exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Compare', exact: true }).click();
+  const compare = page.getByRole('dialog', { name: 'Compare SQL versions' });
+  await expect(compare.getByText('Analyzing both versions as PostgreSQL.')).toBeVisible();
+  await compare.getByRole('button', { name: 'Close SQL comparison' }).click();
+  await expect(page.getByText('Saved locally', { exact: true })).toBeVisible();
+  await page.reload();
+  await expect(dialect).toHaveValue('postgresql');
+});
+
+test('offers Redshift, Databricks and ClickHouse and traces a ClickHouse interval', async ({ page }) => {
+  await page.goto('/app');
+  const dialect = page.getByRole('combobox', { name: 'SQL dialect' });
+  await expect(dialect).toBeEnabled();
+  for (const label of ['Redshift', 'Databricks', 'ClickHouse']) {
+    await expect(dialect.getByRole('option', { name: label, exact: true })).toHaveCount(1);
+  }
+
+  await dialect.selectOption('clickhouse');
+  await page.getByRole('textbox', { name: 'SQL editor' }).fill(
+    'SELECT toStartOfInterval(event_at, INTERVAL 15 MINUTE) AS bucket FROM events',
+  );
+  await page.getByRole('button', { name: 'Visualize', exact: true }).click();
+  await page.getByRole('region', { name: 'SQL lineage graph' }).getByRole('button', { name: /FINAL OUTPUT/ }).click();
+  const inspector = page.getByRole('complementary', { name: 'Node inspector' });
+  await inspector.getByRole('button', { name: 'bucket', exact: true }).click();
+  await expect(inspector.getByText('events.event_at', { exact: true })).toBeVisible();
+  await expect(inspector.getByText('events.MINUTE', { exact: true })).toHaveCount(0);
+});
+
 test('shows the stale graph warning on a narrow screen with the editor closed', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto('/app');

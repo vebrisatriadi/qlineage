@@ -3,6 +3,8 @@ import type { ProjectionLocation } from './column-lineage.ts';
 import type { ColumnProjection, FlowEdge, FlowNode, ParseResult } from './lineage-types';
 import { applyRelationSchema } from './relation-schema.ts';
 import type { RelationSchema } from './relation-schema.ts';
+import { defaultSqlDialect } from './sql-dialect.ts';
+import type { SqlDialect } from './sql-dialect.ts';
 import { parseSql, validateSql } from './sql-parser.ts';
 import { normalizeSql, selectFilters } from './sql-syntax.ts';
 
@@ -267,11 +269,14 @@ export function compareLineage(previous: ParseResult, current: ParseResult): Lin
   };
 }
 
-export function compareSqlVersions(baselineSql: string, nextSql: string, schema: RelationSchema = {}) {
+export function compareSqlVersions(baselineSql: string, nextSql: string, schema: RelationSchema = {}, dialect: SqlDialect = defaultSqlDialect) {
   const baselineErrors = validateSql(baselineSql);
   const nextErrors = validateSql(nextSql);
   const comparison = baselineErrors.length || nextErrors.length
     ? null
-    : compareLineage(applyRelationSchema(parseSql(baselineSql), schema), applyRelationSchema(parseSql(nextSql), schema));
+    : compareLineage(
+      applyRelationSchema(parseSql(baselineSql, dialect), schema),
+      applyRelationSchema(parseSql(nextSql, dialect), schema),
+    );
   return { baselineErrors, nextErrors, comparison };
 }

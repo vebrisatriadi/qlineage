@@ -1,4 +1,6 @@
 import type { ColumnInfo, ColumnProjection, FlowEdge, FlowNode, JoinKind, NodeKind, ParseResult, ProjectionScope } from './lineage-types';
+import { defaultSqlDialect } from './sql-dialect.ts';
+import type { SqlDialect } from './sql-dialect.ts';
 import { identifierParts, joinPredicate, qualifiedMatch, sameIdentifier, sqlTokens } from './sql-syntax.ts';
 
 function cleanName(value: string) { return value.replace(/["'`]/g, '').trim(); }
@@ -9,10 +11,10 @@ function isQuotedIdentifier(value: string) {
   return value.startsWith('"') || value.startsWith('`');
 }
 
-function maskSqlTokens(sql: string, kind: 'quoted' | 'comment', character: string) {
+function maskSqlTokens(sql: string, kind: 'quoted' | 'comment', character: string, include?: (token: string) => boolean) {
   let output = '', cursor = 0;
   for (const token of sqlTokens(sql)) {
-    if (token.kind !== kind) continue;
+    if (token.kind !== kind || (include && !include(token.text))) continue;
     output += sql.slice(cursor, token.start) + token.text.replace(/[^\r\n]/g, character);
     cursor = token.end;
   }
@@ -200,19 +202,20 @@ function splitSelectExpressions(selectList: string) {
   return expressions.filter(Boolean);
 }
 
-function unqualifiedProjectionColumns(selectList: string) {
+function unqualifiedProjectionColumns(selectList: string, dialect: SqlDialect) {
   const keywords = new Set(['all', 'as', 'asc', 'case', 'current_date', 'current_timestamp', 'date', 'decimal', 'desc', 'distinct', 'else', 'end', 'false', 'float', 'following', 'int', 'integer', 'interval', 'null', 'numeric', 'over', 'partition', 'preceding', 'rows', 'string', 'struct', 'then', 'timestamp', 'true', 'unbounded', 'when']);
   const names = new Set<string>();
   splitSelectExpressions(selectList).forEach((expression) => {
     if (/^(?:(?:distinct|all)\s+)?\*(?:\s+(?:exclude|except|replace|rename|ilike)\b|\s*$)/i.test(expression)) { names.add('*'); return; }
     const withoutAlias = expression.replace(/\s+as\s+(?:[\w$-]+|"[^"]+"|`[^`]+`)\s*$/i, '');
     const sanitized = withoutAlias.replace(/'(?:''|[^'])*'/g, (literal) => ' '.repeat(literal.length));
-    const tokens = /\b(?:date|datetime|time|timestamp)_trunc\s*\(/i.test(sanitized) ? projectionTokens(withoutAlias) : [];
-    const datePartOffsets = new Set([...datePartTokenIndexes(tokens.map(([part]) => part))].map((index) => tokens[index].index));
+    const hasDateSyntax = /\b(?:(?:\w+_trunc|date_part|(?:date|time|timestamp)(?:add|diff))\s*\(|interval\b)/i.test(sanitized);
+    const tokens = hasDateSyntax ? projectionTokens(withoutAlias) : [];
+    const datePartOffsets = new Set([...dateSyntaxTokenIndexes(tokens.map(([part]) => part), dialect)].map((index) => tokens[index].index));
     const token = /"(?:[^"]|"")+"|`[^`]+`|\b[A-Za-z_][\w$]*\b/g;
     let match: RegExpExecArray | null;
     while ((match = token.exec(sanitized))) {
-      if (datePartOffsets.has(match.index)) continue;
+      if (datePartOffsets.has(match.index) || isDoubleQuotedString(match[0], dialect)) continue;
       const name = cleanName(match[0]);
       if (/^\s*\(/.test(sanitized.slice(token.lastIndex)) || keywords.has(name.toLowerCase())) continue;
       names.add(name);
@@ -233,16 +236,52 @@ function projectionTokens(expression: string) {
 
 const datePart = /^(?:microsecond|millisecond|second|minute|hour|day|week|isoweek|month|quarter|year|isoyear)$/i;
 const weekday = /^(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)$/i;
+const clickhouseIntervalUnit = /^(?:year|quarter|month|week|day|hour|minute|second|millisecond|microsecond|nanosecond)$/i;
 
-function datePartTokenIndexes(parts: string[]) {
+const unitFirstDateFunctions: Partial<Record<SqlDialect, { functions: RegExp; extraUnits: RegExp }>> = {
+  databricks: {
+    functions: /^timestamp(?:add|diff)$/i,
+    extraUnits: /^dayofyear$/i,
+  },
+  redshift: {
+    functions: /^date(?:add|diff)$/i,
+    extraUnits: /^(?:(?:microsecond|millisecond|second|minute|hour|day|week|month|quarter|year|decade)s?|millennium|millennia|mil|mils|century|centuries|c|cents?|decs?|y|yrs?|qtrs?|mons?|w|d|h|hrs?|m|mins?|s|secs?|ms|msecs?|us|usecs?)$/i,
+  },
+  snowflake: {
+    functions: /^(?:date_trunc|date_part|(?:date|time|timestamp)(?:add|diff))$/i,
+    extraUnits: /^(?:nanosecond|weekiso|yearofweek|yearofweekiso|dayofweek|dayofweekiso|dayofyear|mon|qtr|yr)$/i,
+  },
+};
+
+function dateSyntaxTokenIndexes(parts: string[], dialect: SqlDialect) {
   const indexes = new Set<number>();
-  for (let index = 0; index < parts.length; index++) {
-    if (!/^(?:date|datetime|time|timestamp)_trunc$/i.test(parts[index])
-      || parts[index - 1] === '.' || parts[index + 1] !== '(') continue;
+  const unitFirst = unitFirstDateFunctions[dialect];
+  const unitSecond = dialect === 'generic' || dialect === 'bigquery';
+  if (!unitFirst && !unitSecond && dialect !== 'clickhouse') return indexes;
 
-    // BigQuery's truncation functions put the date part after the input value.
-    // A leading string is also used as the date part in other dialects.
-    if (parts[index + 2]?.startsWith("'") && parts[index + 3] === ',') continue;
+  for (let index = 0; index < parts.length; index++) {
+    if (parts[index - 1] === '.') continue;
+    if (dialect === 'clickhouse') {
+      if (/^interval$/i.test(parts[index]) && /^\d+$/.test(parts[index + 1] ?? '') && clickhouseIntervalUnit.test(parts[index + 2] ?? '')) {
+        indexes.add(index);
+        indexes.add(index + 2);
+      }
+      continue;
+    }
+    if (parts[index + 1] !== '(') continue;
+
+    if (unitFirst) {
+      if (unitFirst.functions.test(parts[index])
+        && parts[index + 3] === ','
+        && (datePart.test(parts[index + 2]) || unitFirst.extraUnits.test(parts[index + 2]))) {
+        indexes.add(index + 2);
+      }
+      continue;
+    }
+    if (!/^(?:date|datetime|time|timestamp)_trunc$/i.test(parts[index])) continue;
+
+    // Generic SQL also accepts the unit-first form when the unit is a string.
+    if (dialect === 'generic' && parts[index + 2]?.startsWith("'") && parts[index + 3] === ',') continue;
     let depth = 0;
     for (let argument = index + 2; argument < parts.length; argument++) {
       const token = parts[argument];
@@ -267,11 +306,13 @@ function datePartTokenIndexes(parts: string[]) {
   return indexes;
 }
 
-function isColumnIdentifier(token: string | undefined): token is string {
-  return Boolean(token && (isQuotedIdentifier(token) || /^[A-Za-z_][\w$]*$/.test(token)));
+function isDoubleQuotedString(token: string, dialect: SqlDialect) {
+  return dialect === 'bigquery' && token.startsWith('"');
 }
 
-function readProjection(expression: string, index: number): ColumnProjection {
+function readProjection(expression: string, index: number, dialect: SqlDialect): ColumnProjection {
+  const isColumnIdentifier = (token: string | undefined): token is string => Boolean(token &&
+    ((isQuotedIdentifier(token) && !isDoubleQuotedString(token, dialect)) || /^[A-Za-z_][\w$]*$/.test(token)));
   const normalized = expression.replace(/^(?:distinct|all)\s+/i, '')
     .replace(/^top\s*(?:\(\s*\d+\s*\)|\d+)\s+(?:percent\s+)?(?:with\s+ties\s+)?/i, '');
   const tokens = projectionTokens(normalized);
@@ -282,7 +323,7 @@ function readProjection(expression: string, index: number): ColumnProjection {
   if (last && isColumnIdentifier(last[0])) {
     const explicitAlias = beforeLast?.[0].toLowerCase() === 'as';
     const gap = beforeLast ? normalized.slice(beforeLast.index + beforeLast[0].length, last.index) : '';
-    const canEndExpression = beforeLast && (/^(?:\)|\]|\d|')/.test(beforeLast[0])
+    const canEndExpression = beforeLast && (/^(?:\)|\]|\d|')/.test(beforeLast[0]) || isDoubleQuotedString(beforeLast[0], dialect)
       || (isColumnIdentifier(beforeLast[0]) && (!projectionKeywords.has(beforeLast[0].toLowerCase()) || /^(?:end|null|true|false)$/i.test(beforeLast[0]))));
     const implicitAlias = Boolean(gap && canEndExpression && !projectionKeywords.has(last[0].toLowerCase())
       && !/^(?:precision|varying|with|without|time|zone)$/i.test(last[0]));
@@ -311,14 +352,15 @@ function readProjection(expression: string, index: number): ColumnProjection {
       issue: plain ? 'Wildcard projections need an explicit column list or schema information.' : 'Wildcard modifiers need an explicit column list.',
     };
   }
-  if (/\b(?:select|over|within\s+group|extract|interval|collate|at\s+time\s+zone|using|filter|trim|position)\b/i.test(syntax)
+  const dateParts = dateSyntaxTokenIndexes(parts, dialect);
+  const hasUnsupportedInterval = parts.some((token, index) => /^interval$/i.test(token) && !dateParts.has(index));
+  if (hasUnsupportedInterval || /\b(?:select|over|within\s+group|extract|collate|at\s+time\s+zone|using|filter|trim|position)\b/i.test(syntax)
     || /(?:\bas|::)\s*\w+\s*</i.test(syntax)
     || /[{}:@?$]/.test(syntax.replaceAll('::', '').replace(/[\w]+\$[\w$]*/g, ''))) {
     return { name, identifier, expression: value, inputs: [], issue: 'This SQL expression needs syntax beyond the column tracer.' };
   }
 
   const inputs: ColumnProjection['inputs'] = [];
-  const dateParts = datePartTokenIndexes(parts);
   let issue: string | undefined;
   for (let cursor = 0; cursor < parts.length; cursor++) {
     const token = parts[cursor];
@@ -353,10 +395,10 @@ function readProjection(expression: string, index: number): ColumnProjection {
   return { name, identifier, expression: value, inputs, issue };
 }
 
-function selectProjections(sql: string, columnAliases: string[] = []) {
+function selectProjections(sql: string, dialect: SqlDialect, columnAliases: string[] = []) {
   const branches = topLevelSetBranches(sql);
   const expressions = splitSelectExpressions(topLevelSelectList(branches[0]));
-  const columns = expressions.map((expression, index) => readProjection(expression, index));
+  const columns = expressions.map((expression, index) => readProjection(expression, index, dialect));
   const wildcardIndex = columns.findIndex((column) => column.name === '*');
   for (const [index, alias] of columnAliases.entries()) {
     if (wildcardIndex >= 0 && index >= wildcardIndex) break;
@@ -494,7 +536,7 @@ function maskSubqueries(sql: string, createId: () => string) {
   return { masked: masked + sql.slice(cursor), definitions };
 }
 
-function referencedColumns(sql: string, ref: RelationReference, scopeRefs: RelationReference[], branches: { sql: string; refs: RelationReference[] }[]) {
+function referencedColumns(sql: string, ref: RelationReference, scopeRefs: RelationReference[], branches: { sql: string; refs: RelationReference[] }[], dialect: SqlDialect) {
   const names = new Set<string>();
   const targetName = ref.name.toLowerCase();
 
@@ -502,6 +544,9 @@ function referencedColumns(sql: string, ref: RelationReference, scopeRefs: Relat
     const matchingRefs = branchRefs.filter((branchRef) => branchRef.name.toLowerCase() === targetName);
     if (!matchingRefs.length) return;
     const selectList = topLevelSelectList(branch);
+    const qualifiedProjectionText = dialect === 'bigquery'
+      ? maskSqlTokens(selectList, 'quoted', ' ', (token) => !token.startsWith('`'))
+      : selectList;
     const fieldsBeforeBranch = names.size;
     const aliases = new Set(matchingRefs.map((branchRef) => cleanName(branchRef.alias || branchRef.name.split('.').pop() || branchRef.name)));
     aliases.add(cleanName(ref.alias || ref.name.split('.').pop() || ref.name));
@@ -509,13 +554,13 @@ function referencedColumns(sql: string, ref: RelationReference, scopeRefs: Relat
       const escaped = alias.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       const qualified = new RegExp(`\\b${escaped}\\.([\\w"\`-]+|\\*)`, 'gi');
       let match: RegExpExecArray | null;
-      while ((match = qualified.exec(selectList))) names.add(cleanName(match[1]));
+      while ((match = qualified.exec(qualifiedProjectionText))) names.add(cleanName(match[1]));
     });
     if (/(?:^|,)\s*(?:distinct\s+)?\*(?=\s*(?:,|$))/i.test(selectList)) names.add('*');
-    if (branchRefs.length === 1 && names.size === fieldsBeforeBranch) unqualifiedProjectionColumns(selectList).forEach((name) => names.add(name));
+    if (branchRefs.length === 1 && names.size === fieldsBeforeBranch) unqualifiedProjectionColumns(selectList, dialect).forEach((name) => names.add(name));
   });
 
-  if (!names.size && scopeRefs.length === 1) unqualifiedProjectionColumns(topLevelSelectList(sql)).forEach((name) => names.add(name));
+  if (!names.size && scopeRefs.length === 1) unqualifiedProjectionColumns(topLevelSelectList(sql), dialect).forEach((name) => names.add(name));
   return [...names].map((name) => ({ name }));
 }
 
@@ -636,7 +681,7 @@ function references(sql: string, subqueries = new Map<string, { label: string; s
   return { refs, outerRefs, issues };
 }
 
-export function parseSql(sql: string): ParseResult {
+export function parseSql(sql: string, dialect: SqlDialect = defaultSqlDialect): ParseResult {
   const projections = new Map<string, ProjectionScope>();
   const relationIssues: ParseResult['relationIssues'] = [];
   if (!sql.trim()) return { nodes: [], edges: [], projections, relationIssues, cteCount: 0, joinCount: 0, recursiveCount: 0 };
@@ -656,7 +701,7 @@ export function parseSql(sql: string): ParseResult {
   const recursiveCtes = new Set<string>();
   let subquerySequence = 0;
   const collect = (body: string, target: string, columnAliases?: string[]) => {
-    const projectedColumns = selectProjections(body, columnAliases);
+    const projectedColumns = selectProjections(body, dialect, columnAliases);
     const scope: ProjectionScope = { columns: projectedColumns, relations: [], incomplete: false, columnAliases };
     projections.set(target, scope);
     outputFields.set(target, projectedColumns.map(({ name }) => ({ name })));
@@ -698,7 +743,7 @@ export function parseSql(sql: string): ParseResult {
       aliasesByNode.set(from, aliases);
       if (!cte && !subqueries.has(from)) {
         external.set(from, { label: ref.name, sqlIdentifier: ref.identifier, kind: ref.kind === 'cte' ? 'source' : ref.kind });
-        const fields = referencedColumns(masked, ref, scopeRefs, branches);
+        const fields = referencedColumns(masked, ref, scopeRefs, branches, dialect);
         externalFields.set(from, [...new Map([...(externalFields.get(from) || []), ...fields].map((field) => [field.name, field])).values()]);
       }
       rawEdges.push({ from, to: target, kind: ref.join, condition: ref.condition, joinClauses, joinColumns: columns, sourceAlias });

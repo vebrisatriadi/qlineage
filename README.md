@@ -53,7 +53,7 @@ If you do not use `nvm`, install Node `24.22.1` or a compatible `24.x` release b
 
 ## Daily workflow
 
-1. **Add SQL** — paste a query, import a `.sql` file, or choose **Try an example** in an empty workspace.
+1. **Add SQL** — paste a query, import a `.sql` file, or choose **Try an example** in an empty workspace. Choose a **SQL dialect** in the editor when you know which warehouse the query targets.
 2. **Visualize** — QLineage validates the input and renders the dependency graph. After you edit the SQL, **Graph out of date** indicates that the graph still reflects the last successful visualization.
 3. **Explore** — choose a search result or select a graph node to open the inspector. Select **Fit** to frame the graph, open **Details** to inspect joins, or enable **Trace dependencies** to highlight upstream and downstream relations.
 4. **Review a change** — choose **Compare**, provide baseline and revised SQL, and review changed filters, joins, expressions, and affected output columns. Expand an affected output to see the changed upstream expression or source and its dependency path.
@@ -61,7 +61,7 @@ If you do not use `nvm`, install Node `24.22.1` or a compatible `24.x` release b
 
 ## Supported SQL patterns
 
-QLineage recognizes common analytics-query constructs across PostgreSQL, Snowflake, BigQuery, Redshift, Databricks, and dbt-style SQL:
+QLineage recognizes common analytics-query constructs across PostgreSQL, Snowflake, BigQuery, Redshift, Databricks, ClickHouse, and dbt-style SQL:
 
 - `WITH` and `WITH RECURSIVE` CTEs
 - Nested subqueries and set operations
@@ -77,6 +77,8 @@ To see downstream impact, select a table or dbt model on the graph and choose a 
 Open **Schema** to paste or import JSON for the current query. Use the source labels shown on the graph and list columns in source order. For example, `{"sales.orders":["id","user_id","amount"],"users":["id","email"]}` lets QLineage expand simple `SELECT *` projections and resolve unqualified columns when only one known relation contains them. Wildcard modifiers, merged join columns, and inputs with insufficient schema can remain unresolved.
 
 Each visualization or side of a comparison accepts one SQL statement. Generated SQL, macros with runtime branches, stored procedures, temporary objects, schema-derived wildcard columns, and vendor-specific syntax can require confirmation in the warehouse, dbt manifest, catalog, or test suite.
+
+**SQL dialect** offers Generic SQL, BigQuery, ClickHouse, Databricks, PostgreSQL, Redshift, and Snowflake. The choice controls editor highlighting and completions, plus lineage rules for supported date functions and quoted values. Examples include Redshift `DATEADD`, Databricks `TIMESTAMPDIFF`, and ClickHouse `toStartOfInterval(event_at, INTERVAL 15 MINUTE)`. It applies to the current graph and both queries in **Compare**, and is saved with the query and its JSON backup. Existing queries start in Generic SQL. Structural validation still runs locally and checks common SQL patterns.
 
 ## Commands
 

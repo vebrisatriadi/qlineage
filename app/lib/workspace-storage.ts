@@ -1,5 +1,7 @@
 import { isRelationSchema } from './relation-schema.ts';
 import type { RelationSchema } from './relation-schema.ts';
+import { defaultSqlDialect, isSqlDialect } from './sql-dialect.ts';
+import type { SqlDialect } from './sql-dialect.ts';
 
 export type GraphViewport = {
   zoom: number;
@@ -15,6 +17,7 @@ export type WorkspaceSnapshot = {
   version: 2;
   sql: string;
   parsedSql: string;
+  dialect: SqlDialect;
   layout: WorkspaceLayout | null;
   schema: RelationSchema;
   savedAt: number;
@@ -36,7 +39,7 @@ const legacySnapshotKey = 'active';
 const queryKey = (id: string) => `query:${id}`;
 
 function emptySnapshot(): WorkspaceSnapshot {
-  return { version: 2, sql: '', parsedSql: '', layout: null, schema: {}, savedAt: 0 };
+  return { version: 2, sql: '', parsedSql: '', dialect: defaultSqlDialect, layout: null, schema: {}, savedAt: 0 };
 }
 
 function isFiniteNumber(value: unknown): value is number {
@@ -59,8 +62,11 @@ function readSnapshot(value: unknown): WorkspaceSnapshot | null {
   if ((snapshot.version !== 1 && snapshot.version !== 2) || typeof snapshot.sql !== 'string' || typeof snapshot.parsedSql !== 'string') return null;
   if (snapshot.layout !== null && !isLayout(snapshot.layout)) return null;
   if (snapshot.version === 2 && !isRelationSchema(snapshot.schema)) return null;
+  const dialect = snapshot.version === 2 && snapshot.dialect !== undefined ? snapshot.dialect : defaultSqlDialect;
+  if (!isSqlDialect(dialect)) return null;
   return {
     version: 2, sql: snapshot.sql, parsedSql: snapshot.parsedSql, layout: snapshot.layout,
+    dialect,
     schema: snapshot.version === 2 ? snapshot.schema! : {},
     savedAt: isFiniteNumber(snapshot.savedAt) ? snapshot.savedAt : 0,
   };
