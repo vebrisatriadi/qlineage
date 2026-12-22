@@ -531,6 +531,28 @@
 }
 
 .saved-query-tools > button { min-height: 32px; font-size: .75rem; }
+.editor-dialect {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 14px;
+  border-bottom: 1px solid var(--line);
+  color: var(--muted);
+  font-size: .75rem;
+}
+
+.editor-dialect select {
+  min-height: 30px;
+  padding: 3px 7px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--ink);
+  font: inherit;
+}
+
+.theme-dark .editor-dialect select { color-scheme: dark; }
 .saved-query-tools .current-query-button {
   display: block;
   min-width: 0;

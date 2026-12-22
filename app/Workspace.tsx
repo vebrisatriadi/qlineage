@@ -14,6 +14,8 @@ import { frameGraph, traceDependencies } from './lib/graph';
 import type { GraphBounds } from './lib/graph';
 import { applyRelationSchema } from './lib/relation-schema';
 import type { RelationSchema } from './lib/relation-schema';
+import { defaultSqlDialect } from './lib/sql-dialect';
+import type { SqlDialect } from './lib/sql-dialect';
 import { findSelectStarWarnings } from './lib/sql-lint';
 import { parseSql, validateSql } from './lib/sql-parser';
 import { breakableIdentifier, kindLabel } from './lib/lineage-types';
@@ -47,7 +49,8 @@ type ViewportRequest = { kind: 'fit' } | { kind: 'center'; nodeId: string };
 type WorkspaceDraft = Omit<WorkspaceSnapshot, 'savedAt'>;
 
 function sameDraft(left: WorkspaceDraft | null, right: WorkspaceDraft) {
-  return Boolean(left && left.sql === right.sql && left.parsedSql === right.parsedSql && left.layout === right.layout && left.schema === right.schema);
+  return Boolean(left && left.sql === right.sql && left.parsedSql === right.parsedSql &&
+    left.dialect === right.dialect && left.layout === right.layout && left.schema === right.schema);
 }
 
 type CanvasProps = {
@@ -696,6 +699,7 @@ export default function Workspace() {
   const [jumpRequest, setJumpRequest] = useState<SqlJumpRequest | null>(null);
   const [workspaceLayout, setWorkspaceLayout] = useState<WorkspaceLayout | null>(null);
   const [schema, setSchema] = useState<RelationSchema>({});
+  const [dialect, setDialect] = useState<SqlDialect>(defaultSqlDialect);
   const [workspaceLoaded, setWorkspaceLoaded] = useState(false);
   const [library, setLibrary] = useState<WorkspaceLibrary | null>(null);
   const [workspaceTool, setWorkspaceTool] = useState<'queries' | 'schema' | null>(null);
@@ -707,11 +711,12 @@ export default function Workspace() {
   const lastWorkspaceStamp = useRef(0);
   const activeId = library?.activeId;
   const activeName = library?.queries.find((query) => query.id === activeId)?.name;
-  const draft = useMemo<WorkspaceDraft>(() => ({ version: 2, sql, parsedSql, layout: workspaceLayout, schema }), [sql, parsedSql, workspaceLayout, schema]);
+  const draft = useMemo<WorkspaceDraft>(() => ({ version: 2, sql, parsedSql, dialect, layout: workspaceLayout, schema }),
+    [sql, parsedSql, dialect, workspaceLayout, schema]);
   const needsSave = Boolean(activeId) && !sameDraft(savedDraft, draft);
   const saveFailed = needsSave && sameDraft(failedDraft, draft);
   const saveLabel = !workspaceLoaded ? 'Loading queries…' : !activeId ? 'Local storage unavailable' : saveFailed ? 'Autosave failed' : needsSave ? 'Saving…' : 'Saved locally';
-  const baseResult = useMemo(() => parseSql(parsedSql), [parsedSql]);
+  const baseResult = useMemo(() => parseSql(parsedSql, dialect), [parsedSql, dialect]);
   const result = useMemo(() => applyRelationSchema(baseResult, schema), [baseResult, schema]);
   const normalizedQuery = query.trim().toLowerCase();
   const searchResults = useMemo(() => normalizedQuery
@@ -779,6 +784,7 @@ export default function Workspace() {
     setSql(snapshot.sql);
     setSqlWarnings(findSelectStarWarnings(snapshot.sql));
     setParsedSql(snapshot.parsedSql);
+    setDialect(snapshot.dialect);
     setSchema(snapshot.schema);
     setWorkspaceLayout(snapshot.layout);
     setValidationErrors([]);
@@ -1018,7 +1024,8 @@ export default function Workspace() {
     <a className="skip-link" href="#lineage-graph">Skip to the lineage graph</a>
     <main id="workspace" tabIndex={-1} className={`workspace ${showEditor ? '' : 'editor-hidden'} ${showInspector ? '' : 'inspector-hidden'} ${resizing ? 'is-resizing' : ''}`} style={{ gridTemplateColumns: `${showEditor ? leftWidth : 0}px minmax(0, 1fr) ${showInspector ? rightWidth : 0}px` }} onMouseMove={resizeSidebar} onMouseUp={() => setResizing(null)} onMouseLeave={() => setResizing(null)}>
       <h1 className="sr-only">QLineage SQL Lineage Visualizer</h1>
-      <SqlEditor key={activeId ?? 'scratch'} value={sql} darkMode={darkMode} ready={workspaceLoaded}
+      <SqlEditor key={activeId ?? 'scratch'} value={sql} darkMode={darkMode} ready={workspaceLoaded} dialect={dialect}
+        onDialectChange={(next) => { setDialect(next); setSelectedColumn(null); }}
         workspaceTools={<div className="saved-query-tools">
           <button type="button" className="history-button current-query-button" title={activeName} aria-label={activeName ? `Saved queries, current query ${activeName}` : 'Saved queries'} aria-haspopup="dialog" disabled={!library}
             onClick={() => setWorkspaceTool('queries')}>{activeName ?? 'Saved queries'}<span aria-hidden="true">⌄</span></button>
@@ -1119,7 +1126,7 @@ export default function Workspace() {
         ) : null}
       </aside>}
     </main>
-    {showComparison && <SqlComparison currentSql={sql} schema={schema} onClose={() => setShowComparison(false)} />}
+    {showComparison && <SqlComparison currentSql={sql} schema={schema} dialect={dialect} onClose={() => setShowComparison(false)} />}
     {workspaceTool === 'queries' && library && <QueryDialog library={library} onAction={changeQuery} onClose={() => setWorkspaceTool(null)} />}
     {workspaceTool === 'schema' && <SchemaDialog schema={schema} onSave={(next) => { setSchema(next); setSelectedColumn(null); setWorkspaceTool(null); }} onClose={() => setWorkspaceTool(null)} />}
     <div role="status" aria-atomic="true">
