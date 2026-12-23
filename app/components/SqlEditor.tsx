@@ -8,7 +8,6 @@ import { foldService, HighlightStyle, syntaxHighlighting } from '@codemirror/lan
 import { tags } from '@lezer/highlight';
 import { EditorView } from '@codemirror/view';
 import type { FlowNode } from '../lib/lineage-types';
-import { isSqlDialect, sqlDialectLabels } from '../lib/sql-dialect';
 import type { SqlDialect } from '../lib/sql-dialect';
 import { findSqlRelationRange } from '../lib/sql-parser';
 
@@ -27,7 +26,6 @@ type SqlEditorProps = {
   validationErrors: string[];
   sqlWarnings: string[];
   onChange: (value: string) => void;
-  onDialectChange: (dialect: SqlDialect) => void;
   onUpload: (event: ChangeEvent<HTMLInputElement>) => void;
   onVisualize: () => void;
   onCompare: () => void;
@@ -198,7 +196,7 @@ function findNodeRange(sql: string, node: SqlNode) {
 }
 
 export function SqlEditor({ value, darkMode, ready, dialect, workspaceTools, validationErrors, sqlWarnings,
-  onChange, onDialectChange, onUpload, onVisualize, onCompare, onHide, jumpTo,
+  onChange, onUpload, onVisualize, onCompare, onHide, jumpTo,
 }: SqlEditorProps) {
   const editorView = useRef<EditorView | null>(null);
   const isInvalid = validationErrors.length > 0;
@@ -229,15 +227,6 @@ export function SqlEditor({ value, darkMode, ready, dialect, workspaceTools, val
   return <aside className="editor-panel" aria-labelledby="sql-editor-heading">
     <div className="panel-head"><h2 id="sql-editor-heading" tabIndex={-1}>SQL editor</h2><div className="editor-head-actions"><button className="compare-button" onClick={onCompare} disabled={!ready}>Compare</button><button className="sidebar-icon-button" onClick={onHide} aria-label="Hide SQL editor" title="Hide SQL editor"><span aria-hidden="true">⇤</span></button></div></div>
     {workspaceTools}
-    <div className="editor-dialect">
-      <label htmlFor="sql-dialect">SQL dialect</label>
-      <select id="sql-dialect" value={dialect} disabled={!ready} onChange={(event) => {
-        const value = event.currentTarget.value;
-        if (isSqlDialect(value)) onDialectChange(value);
-      }}>
-        {Object.entries(sqlDialectLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-      </select>
-    </div>
     <div className="code-wrap"><CodeMirror value={value} editable={ready} readOnly={!ready} width="100%" height="100%" extensions={editorExtensions} basicSetup={{ lineNumbers: true, highlightActiveLine: true, bracketMatching: true, closeBrackets: true, autocompletion: true, foldGutter: true }} onCreateEditor={(view) => { editorView.current = view; }} onChange={onChange} /></div>
     {isInvalid && <div className="validation-errors" id="sql-editor-errors" role="alert"><strong>Invalid SQL</strong>{validationErrors.map((error) => <p key={error}>• {error}</p>)}</div>}
     {sqlWarnings.length > 0 && <div className="sql-warnings" role="status"><strong>Review wildcard selection</strong>{sqlWarnings.map((warning) => <p key={warning}>• {warning}</p>)}</div>}
