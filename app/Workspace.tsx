@@ -14,7 +14,7 @@ import { frameGraph, traceDependencies } from './lib/graph';
 import type { GraphBounds } from './lib/graph';
 import { applyRelationSchema } from './lib/relation-schema';
 import type { RelationSchema } from './lib/relation-schema';
-import { defaultSqlDialect } from './lib/sql-dialect';
+import { defaultSqlDialect, isSqlDialect, sqlDialectLabels } from './lib/sql-dialect';
 import type { SqlDialect } from './lib/sql-dialect';
 import { findSelectStarWarnings } from './lib/sql-lint';
 import { parseSql, validateSql } from './lib/sql-parser';
@@ -1025,14 +1025,31 @@ export default function Workspace() {
     <main id="workspace" tabIndex={-1} className={`workspace ${showEditor ? '' : 'editor-hidden'} ${showInspector ? '' : 'inspector-hidden'} ${resizing ? 'is-resizing' : ''}`} style={{ gridTemplateColumns: `${showEditor ? leftWidth : 0}px minmax(0, 1fr) ${showInspector ? rightWidth : 0}px` }} onMouseMove={resizeSidebar} onMouseUp={() => setResizing(null)} onMouseLeave={() => setResizing(null)}>
       <h1 className="sr-only">QLineage SQL Lineage Visualizer</h1>
       <SqlEditor key={activeId ?? 'scratch'} value={sql} darkMode={darkMode} ready={workspaceLoaded} dialect={dialect}
-        onDialectChange={(next) => { setDialect(next); setSelectedColumn(null); }}
         workspaceTools={<div className="saved-query-tools">
-          <button type="button" className="history-button current-query-button" title={activeName} aria-label={activeName ? `Saved queries, current query ${activeName}` : 'Saved queries'} aria-haspopup="dialog" disabled={!library}
-            onClick={() => setWorkspaceTool('queries')}>{activeName ?? 'Saved queries'}<span aria-hidden="true">⌄</span></button>
-          <button type="button" className="history-button" aria-haspopup="dialog" title="Provide source columns for lineage" disabled={!workspaceLoaded} onClick={() => setWorkspaceTool('schema')}>Schema</button>
-          <div className={`query-save-status ${saveFailed || (workspaceLoaded && !activeId) ? 'query-save-error' : ''}`}>
-            <span role="status">{saveLabel}</span>
-            {saveFailed && <button type="button" className="retry-save" onClick={() => void saveDraft()}>Retry</button>}
+          <div className="editor-query-row">
+            <button type="button" className="current-query-button" title={activeName} aria-label={activeName ? `Saved queries, current query ${activeName}` : 'Saved queries'} aria-haspopup="dialog" disabled={!library}
+              onClick={() => setWorkspaceTool('queries')}>
+              <span className="current-query-name">{activeName ?? 'Saved queries'}</span>
+              <span aria-hidden="true">⌄</span>
+            </button>
+            <div className={`query-save-status ${saveFailed || (workspaceLoaded && !activeId) ? 'query-save-error' : ''}`}>
+              <span role="status">{saveLabel}</span>
+              {saveFailed && <button type="button" className="retry-save" onClick={() => void saveDraft()}>Retry</button>}
+            </div>
+          </div>
+          <div className="editor-settings-row">
+            <div className="editor-dialect">
+              <label htmlFor="sql-dialect"><span className="sr-only">SQL </span>Dialect</label>
+              <select id="sql-dialect" value={dialect} disabled={!workspaceLoaded} onChange={(event) => {
+                const next = event.currentTarget.value;
+                if (!isSqlDialect(next)) return;
+                setDialect(next);
+                setSelectedColumn(null);
+              }}>
+                {Object.entries(sqlDialectLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+              </select>
+            </div>
+            <button type="button" className="history-button" aria-haspopup="dialog" title="Provide source columns for lineage" disabled={!workspaceLoaded} onClick={() => setWorkspaceTool('schema')}>Schema</button>
           </div>
         </div>}
         validationErrors={validationErrors} sqlWarnings={sqlWarnings} onChange={(value) => { setSql(value); setSqlWarnings(findSelectStarWarnings(value)); if (validationErrors.length) setValidationErrors([]); }} onUpload={upload} onVisualize={visualize} onCompare={() => setShowComparison(true)} onHide={() => {
