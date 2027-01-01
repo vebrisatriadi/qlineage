@@ -219,3 +219,33 @@ test('keeps inspector details and workspace actions available on demand', async 
   await inspector.getByRole('button', { name: 'Trace dependencies' }).click();
   await expect(graph.getByText('Tracing dependencies of FINAL OUTPUT')).toBeVisible();
 });
+
+test('explains row impact on metrics and clears it when only sort order changes', async ({ page }) => {
+  await page.emulateMedia({ colorScheme: 'dark' });
+  await page.goto('/app');
+  await page.getByRole('button', { name: 'Compare', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'Compare SQL versions' });
+  const run = dialog.getByRole('button', { name: 'Compare versions' });
+  const impact = dialog.getByRole('region', { name: 'Potential row impact' });
+  const baseline = "WITH sales AS (SELECT amount FROM orders WHERE status = 'paid') SELECT SUM(amount) AS revenue FROM sales";
+  await dialog.getByLabel('Baseline SQL').fill(baseline);
+  await dialog.getByLabel('New SQL').fill(baseline.replace('paid', 'shipped'));
+  await run.click();
+  await expect(impact.getByText('revenue', { exact: true })).toBeVisible();
+  await expect(impact.getByText('SUM(amount)', { exact: true })).toBeVisible();
+  await expect(dialog.getByRole('group', { name: 'Dependency path' })).toHaveText('sales→FINAL OUTPUT');
+  await expect(dialog.getByText(/Different rows may pass/)).toBeVisible();
+  await expect(dialog.getByRole('heading', { name: /Affected output columns/ })).toHaveCount(0);
+
+  await dialog.getByLabel('New SQL').fill(baseline + ' ORDER BY revenue');
+  await expect(impact).toHaveCount(0);
+  await run.click();
+  await expect(dialog.getByText(/The sort order changed/)).toBeVisible();
+  await expect(impact).toHaveCount(0);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await dialog.getByLabel('New SQL').fill(baseline + ' ORDER BY revenue LIMIT 10');
+  await run.click();
+  await expect(impact).toBeVisible();
+  await expect(dialog.getByText('LIMIT 10', { exact: true })).toBeVisible();
+  expect(await dialog.locator('.comparison-dialog').evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+});

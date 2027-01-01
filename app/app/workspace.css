@@ -668,3 +668,16 @@
   .workspace-dialog-content { padding-inline: 14px; }
   .saved-query-tools { padding-inline: 10px; }
 }
+
+.comparison-potential {background:color-mix(in srgb,var(--amber) 8%,var(--panel))}
+.comparison-potential h3 span {background:color-mix(in srgb,var(--amber) 20%,var(--panel))}
+.comparison-potential ul {display:flex;flex-wrap:wrap;gap:6px;list-style:none;margin:0;padding:0}
+.comparison-potential li {
+  display:flex;flex-wrap:wrap;gap:4px 10px;max-width:100%;border:1px solid var(--line);
+  border-radius:6px;background:var(--panel);padding:5px 8px;font-size:.8125rem;overflow-wrap:anywhere;
+}
+.comparison-potential code {color:var(--muted);white-space:pre-wrap}
+.comparison-potential ul + p {margin:8px 0 0}
+.comparison-reason {margin:0;padding:0 10px 8px;font-size:.8125rem;line-height:1.5;color:var(--muted)}
+.comparison-reason .comparison-path {padding:4px 0 0}
+.comparison-list li > p.comparison-reason {padding:8px 10px 0}

@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { compareSqlVersions } from '../lib/lineage-comparison';
-import type { AffectedOutput, ChangeType, LineageChange } from '../lib/lineage-comparison';
+import type { AffectedOutput, ChangeType, LineageChange, LineageComparison } from '../lib/lineage-comparison';
 import type { RelationSchema } from '../lib/relation-schema';
 import { sqlDialectLabels } from '../lib/sql-dialect';
 import type { SqlDialect } from '../lib/sql-dialect';
@@ -22,6 +22,38 @@ const changeLabel: Record<ChangeType, string> = {
 
 const initialChangeCount = 8;
 
+function DependencyPath({ path }: { path: string[] }) {
+  return <div className="comparison-path" role="group" aria-label="Dependency path">
+    {path.map((step, index) => <span key={index}>{index > 0 && <i aria-hidden="true">→</i>}<code>{step}</code></span>)}
+  </div>;
+}
+
+function PotentialOutputs({ outputs }: { outputs: LineageComparison['potentialOutputs'] }) {
+  const [showAll, setShowAll] = useState(false);
+  if (!outputs.length) return null;
+  const hasWildcard = outputs.some(({ label }) => label === '*');
+  return (
+    <section className="comparison-section comparison-impacts comparison-potential" aria-label="Potential row impact">
+      <h3>Potential row impact {!hasWildcard && <span>{outputs.length}</span>}</h3>
+      <p>Different rows may contribute to these outputs. QLineage compares SQL without running it.</p>
+      <ul>
+        {(showAll ? outputs : outputs.slice(0, initialChangeCount)).map(({ label, expression }, index) => (
+          <li key={index}>
+            <strong>{label}</strong>
+            {expression && expression !== label && <code>{expression}</code>}
+          </li>
+        ))}
+      </ul>
+      {hasWildcard && <p>Some wildcard columns could not be listed individually.</p>}
+      {outputs.length > initialChangeCount && (
+        <button className="comparison-use-current" type="button" aria-expanded={showAll} onClick={() => setShowAll(!showAll)}>
+          {showAll ? 'Show fewer' : 'Show ' + (outputs.length - initialChangeCount) + ' more'}
+        </button>
+      )}
+    </section>
+  );
+}
+
 function ChangeList({ title, changes }: { title: string; changes: LineageChange[] }) {
   const [showAll, setShowAll] = useState(false);
   if (!changes.length) return null;
@@ -38,6 +70,12 @@ function ChangeList({ title, changes }: { title: string; changes: LineageChange[
               {change.detail && <small>{change.detail}</small>}
               <span className={'comparison-change ' + change.type}>{changeLabel[change.type]}</span>
             </div>
+            {change.impact && (
+              <div className="comparison-reason">
+                {change.impact.reason}
+                {change.impact.path.length > 1 && <DependencyPath path={change.impact.path} />}
+              </div>
+            )}
             {(change.before !== undefined || change.after !== undefined) && (
               <div className="comparison-snippets">
                 <div><span>Before</span><pre><code>{change.before ?? '—'}</code></pre></div>
@@ -75,9 +113,8 @@ function OutputImpacts({ impacts }: { impacts: AffectedOutput[] }) {
         <summary><strong>{label}</strong></summary>
         <ul className="comparison-list">
           {changes.map((change) => <li key={change.id}>
-            <div className="comparison-path" role="group" aria-label="Dependency path">
-              {change.path.map((step, index) => <span key={index}>{index > 0 && <i aria-hidden="true">→</i>}<code>{step}</code></span>)}
-            </div>
+            {change.windowChanged && <p className="comparison-reason">Window definition changed</p>}
+            <DependencyPath path={change.path} />
             <div className="comparison-snippets">
               <div><span>Before</span><pre><code>{change.before || '—'}</code></pre></div>
               <div><span>After</span><pre><code>{change.after || '—'}</code></pre></div>
@@ -115,7 +152,7 @@ export function SqlComparison({ currentSql, schema, dialect, onClose }: SqlCompa
   const baselineErrors = attempt?.baselineErrors ?? [];
   const nextErrors = attempt?.nextErrors ?? [];
   const comparison = attempt?.comparison;
-  const totalChanges = comparison ? comparison.nodes.length + comparison.relationships.length + comparison.filters.length + comparison.outputColumns.length : 0;
+  const totalChanges = comparison ? comparison.nodes.length + comparison.relationships.length + comparison.filters.length + comparison.rowChanges.length + comparison.outputColumns.length : 0;
   const impactCount = comparison?.affectedOutputs.length ?? 0;
 
   return (
@@ -178,14 +215,17 @@ export function SqlComparison({ currentSql, schema, dialect, onClose }: SqlCompa
           {comparison && (
             <p className="comparison-summary">
               {totalChanges ? totalChanges + (totalChanges === 1 ? ' change found' : ' changes found') : !impactCount && 'No lineage changes found.'}
-              {impactCount > 0 && <span>{totalChanges > 0 && ' · '}{impactCount} affected output {impactCount === 1 ? 'column' : 'columns'}</span>}
+              {impactCount > 0 && <span>{totalChanges > 0 && ' · '}{impactCount} {impactCount === 1 ? 'output has' : 'outputs have'} upstream changes</span>}
+              {comparison.potentialOutputs.length > 0 && <span> · Rows may change</span>}
             </p>
           )}
         </div>
         {comparison && (totalChanges > 0 || impactCount > 0) && (
           <div className="comparison-results">
+            <PotentialOutputs outputs={comparison.potentialOutputs} />
             <ChangeList title="Filters" changes={comparison.filters} />
             <ChangeList title="Relationships" changes={comparison.relationships} />
+            <ChangeList title="Row selection and ordering" changes={comparison.rowChanges} />
             <ChangeList title="Output columns" changes={comparison.outputColumns} />
             <OutputImpacts impacts={comparison.affectedOutputs} />
             <ChangeList title="Nodes" changes={comparison.nodes} />

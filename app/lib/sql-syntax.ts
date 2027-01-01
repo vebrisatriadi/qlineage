@@ -91,15 +91,22 @@ function clauseBoundary(word: string, next: string) {
     || ((word === 'order' || word === 'group') && next === 'by');
 }
 
-export function selectFilters(sql: string) {
+export type SelectClause = {
+  clause: 'WHERE' | 'HAVING' | 'QUALIFY' | 'GROUP BY' | 'ORDER BY' | 'LIMIT' | 'OFFSET' | 'FETCH'
+    | 'DISTINCT' | 'SET' | 'WINDOW';
+  branch: number;
+  sql: string;
+};
+
+export function selectClauses(sql: string) {
   const tokens = [...topLevelTokens(sql)];
-  const filters: { clause: string; branch: number; sql: string }[] = [];
+  const clauses: SelectClause[] = [];
   let branch = 1;
-  let pending: { clause: string; start: number; branch: number } | undefined;
-  const saveFilter = (end: number) => {
+  let pending: { clause: SelectClause['clause']; start: number } | undefined;
+  const save = (end: number) => {
     if (!pending) return;
-    const { clause, start, branch } = pending;
-    filters.push({ clause, branch, sql: sql.slice(start, end).trim() });
+    const { clause, start } = pending;
+    clauses.push({ clause, branch, sql: sql.slice(start, end).trim() });
     pending = undefined;
   };
 
@@ -108,12 +115,67 @@ export function selectFilters(sql: string) {
     const word = token.text.toLowerCase();
     const next = tokens[index + 1]?.text.toLowerCase();
     if (word === 'except' && tokens[index - 1]?.text === '*') return;
-    if (clauseBoundary(word, next)) saveFilter(token.start);
-    if (/^(?:union|intersect|except)$/.test(word)) branch++;
-    if (/^(?:where|having|qualify)$/.test(word)) pending = { clause: word.toUpperCase(), start: token.start, branch };
+    if (word === 'distinct' && tokens[index - 1]?.text.toLowerCase() === 'select') {
+      // topLevelTokens yields the opening parenthesis and skips its contents.
+      const end = next === 'on' && tokens[index + 2]?.text === '('
+        ? tokens[index + 3]?.start ?? sql.length : token.end;
+      clauses.push({ clause: 'DISTINCT', branch, sql: sql.slice(token.start, end).trim() });
+    }
+    if (!clauseBoundary(word, next)) return;
+    save(token.start);
+    if (/^(?:union|intersect|except)$/.test(word)) {
+      const end = next === 'all' || next === 'distinct' ? tokens[index + 1].end : token.end;
+      clauses.push({ clause: 'SET', branch, sql: sql.slice(token.start, end) });
+      branch++;
+    } else if (word === 'group' || word === 'order') {
+      pending = { clause: word === 'group' ? 'GROUP BY' : 'ORDER BY', start: token.start };
+    } else if (/^(?:where|having|qualify|limit|offset|fetch|window)$/.test(word)) {
+      pending = { clause: word.toUpperCase() as SelectClause['clause'], start: token.start };
+    }
   });
-  saveFilter(sql.length);
-  return filters;
+  save(sql.length);
+  return clauses;
+}
+
+// Keep a named window attached only to projections that reference it.
+export function namedWindows(clauses: SelectClause[]) {
+  const definitions = new Map<string, string>();
+  for (const { clause, sql, branch } of clauses) {
+    if (clause !== 'WINDOW' || branch !== 1) continue;
+    const tokens = [...topLevelTokens(sql)];
+    for (let i = 1; i < tokens.length; i++) {
+      if (tokens[i + 1]?.text.toLowerCase() !== 'as' || tokens[i + 2]?.text !== '(') continue;
+      definitions.set(normalizeSql(tokens[i].text), sql.slice(tokens[i].start, tokens[i + 3]?.start).trim());
+    }
+  }
+  return definitions;
+}
+
+export function windowExpression(expression: string, definitions: Map<string, string>) {
+  if (!/\bover\b/i.test(expression)) return;
+  const tokens = [...sqlTokens(expression)].filter(({ kind }) => kind !== 'comment');
+  const windows: string[] = [];
+  const referenced = new Set<string>();
+  tokens.forEach((token, i) => {
+    if (token.text.toLowerCase() !== 'over' || tokens[i - 1]?.text !== ')' || !tokens[i + 1]) return;
+    const inline = tokens[i + 1].text === '(';
+    const name = tokens[i + (inline ? 2 : 1)]?.text;
+    const definition = name && definitions.get(normalizeSql(name));
+    if (definition) referenced.add(definition);
+    let end = i + 1;
+    if (inline) {
+      let depth = 1;
+      while (depth && end + 1 < tokens.length) {
+        const text = tokens[++end].text;
+        if (text === '(') depth++;
+        if (text === ')') depth--;
+      }
+    }
+    windows.push(normalizeSql(expression.slice(token.start, tokens[end].end)));
+  });
+  if (!windows.length) return;
+  const suffix = referenced.size ? '\nWINDOW ' + [...referenced].join(', ') : '';
+  return { expression: expression + suffix, signature: JSON.stringify([...windows, normalizeSql(suffix)]) };
 }
 
 export function joinPredicate(sql: string, start: number) {

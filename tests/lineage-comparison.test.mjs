@@ -23,7 +23,7 @@ test('ignores comments, unquoted casing, and whitespace around SQL tokens', () =
     "SELECT a.id FROM orders a LEFT JOIN refunds b ON a.id=b.id WHERE a.status='OPEN'",
     "select A.ID from ORDERS A /* join note */ left join REFUNDS B on A.ID = B.ID where A.STATUS = 'OPEN';",
   );
-  assert.deepEqual(result, { nodes: [], relationships: [], filters: [], outputColumns: [], affectedOutputs: [] });
+  assert.deepEqual(result, { nodes: [], relationships: [], filters: [], rowChanges: [], potentialOutputs: [], outputColumns: [], affectedOutputs: [] });
 });
 
 test('preserves case, repeated spaces, and escaped quotes inside filter literals', () => {
@@ -133,4 +133,129 @@ test('reports a changed projected input when the final expression stays the same
   assert.deepEqual(path, ['FINAL OUTPUT.id']);
   assert.equal(before, 'old_orders.id');
   assert.equal(after, 'active_orders.id');
+});
+
+test('separates potential aggregate impact from direct expression changes', () => {
+  const baseline = "SELECT SUM(amount) AS revenue, COUNT(*) AS n FROM orders WHERE status = 'paid'";
+  const result = compare(baseline, baseline.replace('paid', 'shipped'));
+  assert.deepEqual(result.potentialOutputs, [
+    { label: 'revenue', expression: 'SUM(amount)' },
+    { label: 'n', expression: 'COUNT(*)' },
+  ]);
+  assert.deepEqual(result.outputColumns, []);
+  assert.deepEqual(result.affectedOutputs, []);
+  assert.equal(result.filters[0].impact.kind, 'rows');
+  assert.deepEqual(result.filters[0].impact.path, ['FINAL OUTPUT']);
+  assert.deepEqual(compare(baseline, baseline.replace('SUM', 'AVG')).potentialOutputs, []);
+});
+
+test('traces row changes through subqueries and CTEs, ignoring unused branches', () => {
+  const baseline = `WITH unused AS (SELECT id FROM users WHERE active),
+    recent AS (SELECT amount FROM (SELECT amount FROM orders WHERE amount > 5) AS o),
+    metrics AS (SELECT SUM(amount) AS total FROM recent)
+    SELECT total FROM metrics`;
+  const unused = compare(baseline, baseline.replace('active', 'enabled'));
+  assert.equal(unused.filters.length, 1);
+  assert.equal(unused.filters[0].impact, undefined);
+  assert.deepEqual(unused.potentialOutputs, []);
+  const result = compare(baseline, baseline.replace(' > 5', ' > 9'));
+  assert.deepEqual(result.filters[0].impact.path, ['o (subquery)', 'recent', 'metrics', 'FINAL OUTPUT']);
+  assert.deepEqual(result.potentialOutputs.map(({ label }) => label), ['total']);
+});
+
+test('reports join type, predicate, addition and removal as potential changes to rows', () => {
+  const base = 'SELECT SUM(o.amount) AS revenue FROM orders o';
+  const joined = base + ' LEFT JOIN customers c ON o.user_id = c.id';
+  for (const revised of [joined.replace('LEFT', 'INNER'), joined.replace('c.id', 'c.parent_id'), base]) {
+    const result = compare(joined, revised);
+    assert.equal(result.relationships[0].impact.kind, 'rows');
+    assert.deepEqual(result.potentialOutputs.map(({ label }) => label), ['revenue']);
+  }
+  assert.equal(compare(base, joined).potentialOutputs.length, 1);
+});
+
+test('shows grouping, deduplication, filters and limits without repeating outputs', () => {
+  const baseline = 'SELECT id, SUM(amount) AS total FROM sales GROUP BY id HAVING SUM(amount) > 0 ORDER BY total LIMIT 5 OFFSET 2';
+  const revised = 'SELECT DISTINCT id, SUM(amount) AS total FROM sales GROUP BY id, region HAVING SUM(amount) > 10 ORDER BY id LIMIT 10 OFFSET 4';
+  const result = compare(baseline, revised);
+  assert.equal(result.filters[0].after, 'HAVING SUM(amount) > 10');
+  assert.deepEqual(result.rowChanges.map(({ after }) => after), ['DISTINCT', 'GROUP BY id, region', 'LIMIT 10', 'OFFSET 4', 'ORDER BY id']);
+  assert.ok(result.rowChanges.every(({ impact }) => impact.kind === 'rows'));
+  assert.deepEqual(result.potentialOutputs.map(({ label }) => label), ['id', 'total']);
+  assert.deepEqual(result.outputColumns, []);
+});
+
+test('distinguishes sorting from selecting a different subset', () => {
+  const baseline = 'SELECT id FROM orders ORDER BY created_at';
+  const revised = baseline + ' DESC';
+  const sorted = compare(baseline, revised);
+  assert.equal(sorted.rowChanges[0].impact.kind, 'order');
+  assert.deepEqual(sorted.potentialOutputs, []);
+  for (const suffix of [' LIMIT 5', ' OFFSET 5', ' FETCH FIRST 5 ROWS ONLY']) {
+    assert.equal(compare(baseline + suffix, revised + suffix).rowChanges[0].impact.kind, 'rows');
+  }
+  const nested = 'SELECT id FROM (' + baseline + ') o LIMIT 5';
+  assert.deepEqual(compare(nested, nested.replace(baseline, revised)).potentialOutputs, []);
+});
+
+test('tracks set operators and branch filters separately without confusing modifiers or quoted text', () => {
+  const base = "SELECT id FROM a WHERE note = 'UNION ALL' UNION ALL SELECT id FROM b WHERE active";
+  const result = compare(base, base.replace('ALL SELECT', 'SELECT').replace('active', 'enabled'));
+  assert.equal(result.rowChanges.length, 1);
+  assert.equal(result.rowChanges[0].before, 'UNION ALL');
+  assert.equal(result.rowChanges[0].after, 'UNION');
+  assert.equal(result.filters[0].detail, 'Branch 2');
+  assert.equal(result.potentialOutputs[0].label, 'id');
+  const wildcard = 'SELECT * EXCEPT (secret) FROM orders';
+  assert.deepEqual(compare(wildcard, wildcard.replace('secret', 'id')).rowChanges, []);
+  const formatted = "SELECT DISTINCT id FROM orders GROUP BY id ORDER BY id LIMIT 5";
+  const same = "select /* LIMIT 2 */ distinct ID from ORDERS group /* JOIN */ by ID order by id limit 5;";
+  assert.deepEqual(compare(formatted, same).potentialOutputs, []);
+});
+
+test('isolates inline window changes from final ordering and row selection', () => {
+  const sql = 'SELECT id, ROW_NUMBER() OVER (PARTITION BY region ORDER BY created_at) AS rn FROM orders ORDER BY id';
+  const result = compare(sql, sql.replace('region', 'country'));
+  assert.deepEqual(result.outputColumns.map(({ label, detail }) => [label, detail]), [['rn', 'Window definition changed']]);
+  assert.deepEqual(result.rowChanges, []);
+  assert.deepEqual(result.potentialOutputs, []);
+  const qualified = sql.replace('FROM orders', 'FROM orders QUALIFY rn = 1');
+  const filtered = compare(qualified, qualified.replace('rn = 1', 'rn <= 2'));
+  assert.equal(filtered.filters[0].after, 'QUALIFY rn <= 2');
+  assert.equal(filtered.potentialOutputs.length, 2);
+});
+
+test('resolves referenced named windows through intermediate projections', () => {
+  const sql = `WITH ranked AS (
+    SELECT id, ROW_NUMBER() OVER w AS rn, RANK() OVER v AS r FROM orders
+    WINDOW w AS (PARTITION BY region ORDER BY created_at), v AS (ORDER BY amount)
+  ) SELECT id, rn, r FROM ranked`;
+  const result = compare(sql, sql.replace('region', 'country'));
+  assert.deepEqual(result.affectedOutputs.map(({ label }) => label), ['rn']);
+  const change = result.affectedOutputs[0].changes[0];
+  assert.equal(change.windowChanged, true);
+  assert.match(change.after, /PARTITION BY country/);
+  assert.deepEqual(change.path, ['ranked.rn', 'FINAL OUTPUT.rn']);
+  assert.deepEqual(result.potentialOutputs, []);
+});
+
+test('uses the revised schema-expanded output list and keeps duplicate aliases', () => {
+  const sql = 'SELECT * FROM orders';
+  const { comparison } = compareSqlVersions(sql, sql + ' WHERE active', {orders: ['id', 'amount']});
+  assert.deepEqual(comparison.potentialOutputs.map(({ label }) => label), ['id', 'amount']);
+  const duplicate = 'SELECT a AS x, b AS x FROM t WHERE a > 0';
+  assert.deepEqual(compare(duplicate, duplicate.replace('> 0', '> 1')).potentialOutputs.map(({ label }) => label), ['x', 'x']);
+});
+
+test('recognizes changed window inputs to unchanged QUALIFY and limited ORDER BY clauses', () => {
+  const base = 'SELECT id, ROW_NUMBER() OVER (PARTITION BY region ORDER BY t) AS rn FROM orders';
+  const qualified = base + ' QUALIFY rn = 1';
+  const result = compare(qualified, qualified.replace('region', 'country'));
+  assert.deepEqual(result.potentialOutputs.map(({ label }) => label), ['id', 'rn']);
+  assert.match(result.filters[0].before, /PARTITION BY region/);
+  assert.match(result.filters[0].after, /PARTITION BY country/);
+  const limited = base + ' ORDER BY rn LIMIT 3';
+  assert.equal(compare(limited, limited.replace('region', 'country')).potentialOutputs.length, 2);
+  const unrelated = base + " QUALIFY RANK() OVER (ORDER BY t) = 1 AND note = 'rn'";
+  assert.deepEqual(compare(unrelated, unrelated.replace('region', 'country')).potentialOutputs, []);
 });
