@@ -213,13 +213,24 @@ export const articles: Record<GuideTopic, GuideArticle> = {
         title: 'Read the change summary',
         content: <>
           <ul>
+            <li><strong>Potential row impact</strong> lists both <code>order_id</code> and <code>net_revenue</code>. The revised filter and join may change which orders appear, even though the expression for <code>order_id</code> stays the same.</li>
             <li><strong>Filters</strong> shows the change from paid orders to paid or settled orders.</li>
             <li><strong>Relationships</strong> shows the change from LEFT JOIN to INNER JOIN, while the key still matches <code>order_id</code>.</li>
             <li><strong>Output columns</strong> shows how <code>net_revenue</code> now subtracts the refund amount. The output name stays the same.</li>
             <li><strong>Affected output columns</strong> shows where an upstream expression or input changed for a final column with the same expression. Expand a column to read the dependency path and the before-and-after values.</li>
             <li><strong>Nodes</strong> shows added, removed, or changed lineage nodes when the compared queries change their graph structure or node details.</li>
           </ul>
-          <p>Read the before-and-after snippets to review each change in context. Use <strong>Filters</strong> and <strong>Relationships</strong> to review changes to which rows contribute. Confirm metric equivalence by running both versions against the same test data when the expected result should match.</p>
+          <p>Read the reason beside each change. For a filter in a CTE, follow its path to the final query. A change in an unused CTE can appear in the diff without a path to the result.</p>
+        </>,
+      },
+      {
+        id: 'row-impact',
+        title: 'Which changes can affect a metric?',
+        content: <>
+          <p>Suppose both versions calculate <code>SUM(amount) AS revenue</code>. A new <code>WHERE</code> condition can change the orders included in the sum. A different join can repeat an order. Either change can affect revenue without editing the calculation.</p>
+          <p><strong>Row selection and ordering</strong> covers grouping, duplicate removal, set operations, sorting and limits. Changing <code>ORDER BY</code> alone changes the sort order. With <code>LIMIT 10</code> it can also change which ten rows appear.</p>
+          <p>In a window function, changing <code>PARTITION BY</code> can change a rank or running total. Look for <strong>Window definition changed</strong> on the relevant calculation. Review <code>QUALIFY</code> for filters applied after window calculations.</p>
+          <p>QLineage does not run SQL. A potential impact is a reason to check row counts and totals on the same test data. Incomplete lineage can hide changes.</p>
         </>,
       },
     ],

@@ -6,7 +6,9 @@ import type { RelationSchema } from './relation-schema.ts';
 import { defaultSqlDialect } from './sql-dialect.ts';
 import type { SqlDialect } from './sql-dialect.ts';
 import { parseSql, validateSql } from './sql-parser.ts';
-import { normalizeSql, selectFilters } from './sql-syntax.ts';
+import { normalizeSql } from './sql-syntax.ts';
+import { comparisonScopes, isFilter } from './row-impact.ts';
+import type { ComparisonScopes, RowImpact } from './row-impact';
 
 export type ChangeType = 'added' | 'removed' | 'modified';
 
@@ -16,6 +18,9 @@ type ComparedItem = {
   detail?: string;
   sql?: string;
   signature: string;
+  contextSql?: string;
+  impact?: RowImpact;
+  windowSignature?: string;
 };
 
 export type LineageChange = {
@@ -25,12 +30,15 @@ export type LineageChange = {
   detail?: string;
   before?: string;
   after?: string;
+  impact?: RowImpact;
 };
 
 export type LineageComparison = {
   nodes: LineageChange[];
   relationships: LineageChange[];
   filters: LineageChange[];
+  rowChanges: LineageChange[];
+  potentialOutputs: { label: string; expression?: string }[];
   outputColumns: LineageChange[];
   affectedOutputs: AffectedOutput[];
 };
@@ -38,7 +46,7 @@ export type LineageComparison = {
 export type AffectedOutput = {
   id: string;
   label: string;
-  changes: { id: string; path: string[]; before: string; after: string }[];
+  changes: { id: string; path: string[]; before: string; after: string; windowChanged?: boolean }[];
 };
 
 function indexItems<T extends ComparedItem>(items: T[]) {
@@ -63,13 +71,16 @@ function compareItems(previous: ComparedItem[], current: ComparedItem[]): Lineag
     const detail = old?.detail && next?.detail && old.detail !== next.detail
       ? old.detail + ' → ' + next.detail
       : item.detail;
+    const showContext = old && next && (old.contextSql || next.contextSql) && normalizeSql(old.sql) === normalizeSql(next.sql);
+    const impact = next?.impact?.kind === 'rows' ? next.impact : old?.impact ?? next?.impact;
     changes.push({
       id,
       label: item.label,
       type: !old ? 'added' : !next ? 'removed' : 'modified',
-      detail,
-      before: old?.sql,
-      after: next?.sql,
+      detail: old && next && old.windowSignature !== next.windowSignature ? 'Window definition changed' : detail,
+      ...(impact && { impact }),
+      before: showContext ? old.contextSql ?? old.sql : old?.sql,
+      after: showContext ? next.contextSql ?? next.sql : next?.sql,
     });
   }
   return changes.sort((left, right) => left.label.localeCompare(right.label));
@@ -106,7 +117,7 @@ function edgeSnippet(edge: FlowEdge) {
   return joinSnippet(edge.kind.toUpperCase() + ' JOIN', edge.condition);
 }
 
-function relationshipsOf(result: ParseResult): ComparedItem[] {
+function relationshipsOf(result: ParseResult, scopes: ComparisonScopes): ComparedItem[] {
   const nodes = new Map(result.nodes.map((node) => [node.id, node]));
   return result.edges.map((edge) => {
     const from = nodes.get(edge.from);
@@ -118,22 +129,34 @@ function relationshipsOf(result: ParseResult): ComparedItem[] {
       detail: edge.kind === 'from' ? 'Dependency' : edge.kind === 'filter' ? 'Filter subquery' : edge.kind === 'recursive' ? 'Recursive dependency' : undefined,
       sql,
       signature: JSON.stringify([edge.kind, normalizeSql(sql)]),
+      impact: edge.joinClauses?.length ? scopes.get(edge.to)?.impact('JOIN') : undefined,
     };
   });
 }
 
-function filtersOf(result: ParseResult): ComparedItem[] {
-  return result.nodes.flatMap((node) => {
-    const filters = selectFilters(node.sql);
-    const hasBranches = filters.some(({ branch }) => branch > 1);
-    return filters.map(({ clause, branch, sql }) => ({
-      key: JSON.stringify([nodeKey(node), clause, branch]),
-      label: node.label + ' · ' + clause,
-      detail: hasBranches ? 'Branch ' + branch : undefined,
-      sql,
-      signature: normalizeSql(sql),
-    }));
-  });
+function clausesOf(result: ParseResult, scopes: ComparisonScopes) {
+  const filters: ComparedItem[] = [];
+  const rows: ComparedItem[] = [];
+  for (const node of result.nodes) {
+    const scope = scopes.get(node.id)!;
+    const hasBranches = scope.clauses.some(({ clause }) => clause === 'SET');
+    for (const entry of scope.clauses) {
+      const { clause, branch, sql } = entry;
+      if (clause === 'WINDOW') continue;
+      const items = isFilter(clause) ? filters : rows;
+      const contextSql = scope.windowContext(entry);
+      items.push({
+        key: JSON.stringify([nodeKey(node), clause, branch]),
+        label: node.label + ' · ' + (clause === 'SET' ? 'Set operation' : clause),
+        detail: clause === 'SET' ? 'Branches ' + branch + ' and ' + (branch + 1) : hasBranches ? 'Branch ' + branch : undefined,
+        sql,
+        contextSql,
+        signature: normalizeSql(contextSql ?? sql),
+        impact: scope.impact(clause),
+      });
+    }
+  }
+  return { filters, rows };
 }
 
 function projectionKey(projection: ColumnProjection | undefined, name: string, index: number) {
@@ -142,19 +165,21 @@ function projectionKey(projection: ColumnProjection | undefined, name: string, i
   return projection ? 'position:' + index : 'name:' + normalizeSql(name);
 }
 
-function outputColumnsOf(result: ParseResult) {
+function outputColumnsOf(result: ParseResult, scopes: ComparisonScopes) {
   const output = result.nodes.find((node) => node.kind === 'output');
   if (!output) return [];
   const columns = result.projections.get(output.id)?.columns;
   return output.fields.map((field, index) => {
     const projection = columns?.[index];
-    const expression = projection?.expression;
+    const window = scopes.get(output.id)?.projectionWindows?.[index];
+    const expression = window?.expression ?? projection?.expression;
     return {
       key: projectionKey(projection, field.name, index),
       index,
       label: field.name,
       sql: expression,
       signature: normalizeSql(expression),
+      windowSignature: window?.signature,
     };
   });
 }
@@ -167,9 +192,9 @@ function impactNodeKey(node: FlowNode) {
   return [node.kind, node.sqlIdentifier ? normalizeSql(node.sqlIdentifier) : node.label];
 }
 
-function indexProjectionSteps(result: ParseResult) {
+function indexProjectionSteps(result: ParseResult, scopes: ComparisonScopes) {
   const nodes = new Map(result.nodes.map((node) => [node.id, node]));
-  const locations = new Map<string, { id: string; label: string; expression: string }>();
+  const locations = new Map<string, { id: string; label: string; expression: string; windowSignature?: string }>();
   for (const [nodeId, scope] of result.projections) {
     const node = nodes.get(nodeId);
     if (!node) continue;
@@ -179,10 +204,12 @@ function indexProjectionSteps(result: ParseResult) {
       const name = projectionKey(column, column.name, index);
       const occurrence = occurrences.get(name) ?? 0;
       occurrences.set(name, occurrence + 1);
+      const window = scopes.get(nodeId)?.projectionWindows?.[index];
       locations.set(locationKey({ nodeId, index }), {
         id: JSON.stringify([...nodeIdentity, name, occurrence]),
         label: node.label + '.' + column.name,
-        expression: column.expression,
+        expression: window?.expression ?? column.expression,
+        windowSignature: window?.signature,
       });
     });
   }
@@ -191,7 +218,7 @@ function indexProjectionSteps(result: ParseResult) {
 
 function outputPathSteps(result: ParseResult, root: ProjectionLocation, { nodes, locations }: ReturnType<typeof indexProjectionSteps>) {
   const trace = traceColumn(result, root.nodeId, root.index);
-  const steps = new Map<string, { path: string[]; expression: string; inputs: string; inputSignature: string }>();
+  const steps = new Map<string, { path: string[]; expression: string; windowSignature?: string; inputs: string; inputSignature: string }>();
   if (!trace) return { steps, fullyResolved: false };
 
   const upstream = new Map<string, ProjectionLocation[]>();
@@ -224,19 +251,20 @@ function outputPathSteps(result: ParseResult, root: ProjectionLocation, { nodes,
       if (parent) inputs.set(parent.id, parent.label);
       queue.push({ location, downstream: path });
     }
-    steps.set(step.id, { path, expression: step.expression, inputs: [...inputs.values()].sort().join('\n'), inputSignature: JSON.stringify([...inputs.keys()].sort()) });
+    steps.set(step.id, { path, expression: step.expression, windowSignature: step.windowSignature, inputs: [...inputs.values()].sort().join('\n'), inputSignature: JSON.stringify([...inputs.keys()].sort()) });
   }
   return { steps, fullyResolved: trace.unresolved.length === 0 };
 }
 
-function affectedOutputColumns(previous: ParseResult, current: ParseResult, beforeColumns: ReturnType<typeof outputColumnsOf>, afterColumns: ReturnType<typeof outputColumnsOf>) {
+function affectedOutputColumns(previous: ParseResult, current: ParseResult, previousScopes: ComparisonScopes, currentScopes: ComparisonScopes,
+  beforeColumns: ReturnType<typeof outputColumnsOf>, afterColumns: ReturnType<typeof outputColumnsOf>) {
   const beforeByKey = indexItems(beforeColumns);
   const beforeOutput = previous.nodes.find((node) => node.kind === 'output');
   const currentOutput = current.nodes.find((node) => node.kind === 'output');
   const impacts: AffectedOutput[] = [];
   if (!beforeOutput || !currentOutput) return impacts;
-  const previousSteps = indexProjectionSteps(previous);
-  const currentSteps = indexProjectionSteps(current);
+  const previousSteps = indexProjectionSteps(previous, previousScopes);
+  const currentSteps = indexProjectionSteps(current, currentScopes);
   for (const [id, after] of indexItems(afterColumns)) {
     const before = beforeByKey.get(id);
     if (!before || before.signature !== after.signature) continue;
@@ -247,7 +275,7 @@ function affectedOutputColumns(previous: ParseResult, current: ParseResult, befo
       const old = oldTrace.steps.get(stepId);
       if (!old) continue;
       if (normalizeSql(old.expression) !== normalizeSql(step.expression)) {
-        changes.push({ id: stepId, path: step.path, before: old.expression, after: step.expression });
+        changes.push({ id: stepId, path: step.path, before: old.expression, after: step.expression, windowChanged: old.windowSignature !== step.windowSignature });
       } else if (oldTrace.fullyResolved && newTrace.fullyResolved && old.inputSignature !== step.inputSignature) {
         changes.push({ id: stepId, path: step.path, before: old.inputs, after: step.inputs });
       }
@@ -258,14 +286,26 @@ function affectedOutputColumns(previous: ParseResult, current: ParseResult, befo
 }
 
 export function compareLineage(previous: ParseResult, current: ParseResult): LineageComparison {
-  const beforeColumns = outputColumnsOf(previous);
-  const afterColumns = outputColumnsOf(current);
+  const previousScopes = comparisonScopes(previous);
+  const currentScopes = comparisonScopes(current);
+  const beforeColumns = outputColumnsOf(previous, previousScopes);
+  const afterColumns = outputColumnsOf(current, currentScopes);
+  const before = clausesOf(previous, previousScopes);
+  const after = clausesOf(current, currentScopes);
+  const filters = compareItems(before.filters, after.filters);
+  const rowChanges = compareItems(before.rows, after.rows);
+  const relationships = compareItems(relationshipsOf(previous, previousScopes), relationshipsOf(current, currentScopes));
+  // Row membership can affect every projection, including COUNT(*) and literals.
+  // Store this list once, separately from proven expression dependencies.
+  const mayChangeRows = [...filters, ...rowChanges, ...relationships].some((change) => change.impact?.kind === 'rows');
   return {
     nodes: compareItems(nodesOf(previous), nodesOf(current)),
-    relationships: compareItems(relationshipsOf(previous), relationshipsOf(current)),
-    filters: compareItems(filtersOf(previous), filtersOf(current)),
+    relationships,
+    filters,
+    rowChanges,
+    potentialOutputs: mayChangeRows ? afterColumns.map(({ label, sql }) => ({ label, expression: sql })) : [],
     outputColumns: compareItems(beforeColumns, afterColumns),
-    affectedOutputs: affectedOutputColumns(previous, current, beforeColumns, afterColumns),
+    affectedOutputs: affectedOutputColumns(previous, current, previousScopes, currentScopes, beforeColumns, afterColumns),
   };
 }
 

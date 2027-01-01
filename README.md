@@ -21,7 +21,8 @@ QLineage turns a SQL statement into an interactive graph of sources, dbt referen
 | **Column context** | Shows projected fields and detected join fields. |
 | **Column lineage** | Select a projected column to see the source columns and intermediate projections that feed its expression. |
 | **Downstream column impact** | Select a source column to find the intermediate and final output columns that use it. |
-| **Version comparison** | Validates both SQL versions and shows before-and-after snippets for changes to filters, joins, and output expressions. |
+| **Version comparison** | Compares filters, joins, grouping, set operations, ordering, limits, and output expressions side by side. |
+| **SQL impact analysis** | Separates changes to individual calculations from possible changes to the rows behind a result. |
 | **SQL guardrails** | Blocks common structural errors, including duplicate CTE names, and flags `SELECT *` as a review warning. |
 | **Saved queries** | Keeps named queries, their graph layouts, and optional schemas in the browser, with portable JSON backups. |
 | **Shareable output** | Exports the graph as SVG, PNG, or JPG for design docs and pull requests. |
@@ -56,8 +57,16 @@ If you do not use `nvm`, install Node `24.22.1` or a compatible `24.x` release b
 1. **Add SQL** — paste a query, import a `.sql` file, or choose **Try an example** in an empty workspace. Choose a **SQL dialect** in the editor when you know which warehouse the query targets.
 2. **Visualize** — QLineage validates the input and renders the dependency graph. After you edit the SQL, **Graph out of date** indicates that the graph still reflects the last successful visualization.
 3. **Explore** — choose a search result or select a graph node to open the inspector. Select **Fit** to frame the graph, open **Details** to inspect joins, or enable **Trace dependencies** to highlight upstream and downstream relations.
-4. **Review a change** — choose **Compare**, provide baseline and revised SQL, and review changed filters, joins, expressions, and affected output columns. Expand an affected output to see the changed upstream expression or source and its dependency path.
+4. **Review a change** — choose **Compare**, provide baseline and revised SQL, and review **Potential row impact** alongside expression changes. Expand an affected output to see the changed upstream expression or source and its dependency path.
 5. **Switch or save a query** — choose the current query name in the editor to create, rename, or open a saved query. The editor shows autosave status. Export an image for documentation or download a JSON backup to move the current query between browser profiles.
+
+## Reviewing SQL impact
+
+In **Compare**, changing `WHERE status = 'paid'` to `WHERE status = 'shipped'` can affect `SUM(amount) AS revenue` even when the calculation is identical. **Potential row impact** lists the revised outputs that may receive different rows. Each relevant change includes a reason and, for upstream changes, a path to the final query. Unused CTEs still appear in the diff.
+
+- Filters (`WHERE`, `HAVING`, `QUALIFY`), joins, `GROUP BY`, `DISTINCT`, set operators, `LIMIT`, `OFFSET`, and `FETCH` can affect row membership or multiplicity. A standalone `ORDER BY` is reported as a sort change. With a row limit in the same query it can also affect which rows are returned.
+- **Output columns** shows direct expression changes. **Affected output columns** traces changed inputs or calculations through intermediate projections. Window definitions are compared for the expressions that reference them.
+- This is a static review of the parsed SQL. It cannot predict actual values or prove equivalence. Incomplete dependencies, generated SQL, and unsupported syntax can hide changes. Verify sensitive metrics on representative data.
 
 ## Supported SQL patterns
 
@@ -121,6 +130,7 @@ The parser and visualizer run on the client. Each saved query has a name, draft 
 | [`app/lib/lineage-types.ts`](app/lib/lineage-types.ts) | Shared node, edge, and column contracts. |
 | [`app/lib/graph.ts`](app/lib/graph.ts) | Pure graph traversal for dependency tracing. |
 | [`app/lib/lineage-comparison.ts`](app/lib/lineage-comparison.ts) | Pure diff logic for nodes, relationships, and output columns. |
+| [`app/lib/row-impact.ts`](app/lib/row-impact.ts) | Row impact reasons and dependency paths for SQL comparisons. |
 | [`app/lib/sql-lint.ts`](app/lib/sql-lint.ts) | Non-blocking SQL quality warnings. |
 | [`app/lib/workspace-storage.ts`](app/lib/workspace-storage.ts) | IndexedDB persistence and JSON backup validation. |
 | [`app/app/workspace.css`](app/app/workspace.css) | Workspace layout, theming, graph, and responsive styles. |
