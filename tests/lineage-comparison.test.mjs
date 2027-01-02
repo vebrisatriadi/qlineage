@@ -317,3 +317,30 @@ test('ignores positional branch alias changes and unused membership tests', () =
   const unused = 'WITH unused AS (' + sql + ') SELECT id FROM orders';
   assert.deepEqual(compare(unused, unused.replace('customer_id', 'account_id')).potentialOutputs, []);
 });
+
+test('detects shifted wildcard grouping and limited ordering with unchanged SQL', () => {
+  const sql = 'SELECT * FROM sales GROUP BY 1, 2, 3 ORDER BY 3 LIMIT 1';
+  const { comparison } = compareSqlVersions(sql, sql, {sales: ['id','region','cost','tax']},
+    'postgresql', {sales: ['id','cost','tax']});
+  assert.deepEqual(comparison.rowChanges.map(c => c.label.split(' · ').at(-1)), ['GROUP BY','ORDER BY']);
+  const order = comparison.rowChanges[1];
+  assert.match(order.before, /sales.tax/);
+  assert.match(order.after, /sales.cost/);
+  assert.equal(order.impact.kind, 'rows');
+});
+
+test('tracks positional UNION ALL changes and reports missing wildcard schemas on either side', () => {
+  const sql = 'SELECT * FROM sales UNION ALL SELECT * FROM credits';
+  const before = { sales: ['id','cost'], credits: ['id','fee'] };
+  const after = { ...before, credits: ['fee','id'] };
+  const full = compareSqlVersions(sql, sql, after, 'postgresql', before);
+  assert.deepEqual(full.comparison.affectedOutputs.map(c => c.label), ['id','cost']);
+  assert.deepEqual(full.comparison.potentialOutputs, []);
+  for (const schemas of [[before, {sales: ['id','cost']}], [{sales: ['id','cost']}, after]]) {
+    const result = compareSqlVersions(sql, sql, schemas[1], 'postgresql', schemas[0]);
+    assert.deepEqual(result.missingSchemas, ['credits']);
+    assert.deepEqual(result.comparison.affectedOutputs, []);
+  }
+  const qualified = 'SELECT s.* FROM sales s JOIN credits c ON s.id=c.id';
+  assert.deepEqual(compareSqlVersions(qualified, qualified, { sales: ['id'] }).missingSchemas, []);
+});

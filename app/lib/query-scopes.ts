@@ -106,7 +106,7 @@ export function* topLevelTokens(sql: string) {
   }
 }
 
-export function setColumns(scopes: ColumnProjection[][], ids: string[], operators: string[], aliases?: string[]) {
+export function setColumns(scopes: ColumnProjection[][], ids: string[], operators: string[], aliases?: string[], orderKeys: string[] = []) {
   const first = scopes[0];
   // A branch may be much wider than the result. Index names once per scope.
   const indexes = scopes.map(fields => {
@@ -119,7 +119,7 @@ export function setColumns(scopes: ColumnProjection[][], ids: string[], operator
     });
     return { byIdentifier, wildcard: fields.some(field => field.name === '*') };
   });
-  return first.map((column, index) => {
+  const outputs = first.map((column, index) => {
     const identifier = aliases?.[index] ?? column.identifier;
     const result: ColumnProjection = {
       name: identifier ? identifierName(identifier) : column.name, identifier,
@@ -143,4 +143,14 @@ export function setColumns(scopes: ColumnProjection[][], ids: string[], operator
     });
     return result;
   });
+  const controls = orderKeys.map(key => {
+    const positions = outputs.flatMap((column, i) =>
+      column.identifier && sameIdentifier(column.identifier, key) ? [i + 1] : []);
+    const ordinal = /^[1-9]\d*$/.test(key) ? Number(key) : positions.length === 1 ? positions[0] : 0;
+    return { role: 'ORDER BY', parts: [key], ordinal };
+  });
+  if (controls.length) {
+    for (const output of outputs) output.controls = [...(output.controls ?? []), ...controls];
+  }
+  return outputs;
 }

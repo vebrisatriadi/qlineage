@@ -143,10 +143,12 @@ function clausesOf(result: ParseResult, scopes: ComparisonScopes) {
   const rows: ComparedItem[] = [];
   for (const node of result.nodes) {
     const scope = scopes.get(node.id)!;
-    const hasBranches = scope.clauses.some(({ clause }) => clause === 'SET');
+    const branchCount = scope.clauses.filter(({ clause }) => clause === 'SET').length + 1;
     for (const entry of scope.clauses) {
       const { clause, branch, sql } = entry;
-      if (clause === 'WINDOW' || (hasBranches && clause !== 'SET')) continue;
+      const setTail = branchCount > 1 && branch === branchCount
+        && ['ORDER BY', 'LIMIT', 'OFFSET', 'FETCH'].includes(clause);
+      if (clause === 'WINDOW' || (branchCount > 1 && clause !== 'SET' && !setTail)) continue;
       const items = isFilter(clause) ? filters : rows;
       const contextSql = scope.clauseContext(entry);
       items.push({
@@ -354,6 +356,7 @@ export function compareSqlVersions(baselineSql: string, nextSql: string, schema:
   if (baselineErrors.length || nextErrors.length) return { baselineErrors, nextErrors, comparison: null, graph: null };
   const before = applyRelationSchema(parseSql(baselineSql, baselineDialect), baselineSchema);
   const after = applyRelationSchema(parseSql(nextSql, dialect), schema);
+  const missingSchemas = new Set([...before.missingSchemas, ...after.missingSchemas]);
   const comparison = compareLineage(before, after);
-  return { baselineErrors, nextErrors, comparison, graph: compareGraph(before, after, comparison) };
+  return { baselineErrors, nextErrors, missingSchemas: [...missingSchemas], comparison, graph: compareGraph(before, after, comparison) };
 }

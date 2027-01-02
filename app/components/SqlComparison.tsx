@@ -165,6 +165,7 @@ export function SqlComparison({ pair, currentSql, schema, dialect, onClose }: Sq
   const baselineErrors = attempt?.baselineErrors ?? [];
   const nextErrors = attempt?.nextErrors ?? [];
   const comparison = attempt?.comparison;
+  const missingSchemas = attempt?.missingSchemas ?? [];
   const totalChanges = comparison ? comparison.nodes.length + comparison.relationships.length + comparison.filters.length + comparison.rowChanges.length + comparison.outputColumns.length : 0;
   const impactCount = comparison?.affectedOutputs.length ?? 0;
 
@@ -235,8 +236,9 @@ export function SqlComparison({ pair, currentSql, schema, dialect, onClose }: Sq
         <div role="status" aria-atomic="true">
           {comparison && (
             <p className="comparison-summary">
-              {totalChanges ? totalChanges + (totalChanges === 1 ? ' change found' : ' changes found') : !impactCount && 'No lineage changes found.'}
+              {totalChanges ? totalChanges + (totalChanges === 1 ? ' change found' : ' changes found') : !impactCount && !missingSchemas.length && 'No lineage changes found.'}
               {impactCount > 0 && <span>{totalChanges > 0 && ' · '}{impactCount} {impactCount === 1 ? 'output has' : 'outputs have'} upstream changes</span>}
+              {missingSchemas.length > 0 && <span> Comparison incomplete. Add schema for {missingSchemas.join(', ')} to expand * and verify column positions.</span>}
               {comparison.potentialOutputs.length > 0 && <span> · Rows may change</span>}
             </p>
           )}

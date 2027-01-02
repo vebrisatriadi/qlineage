@@ -155,3 +155,26 @@ test('preserves the role of a filter that references a grandparent', () => {
   assert.deepEqual(direct, ['items.price']);
   assert.deepEqual(controls, ['WHERE · items.order_id', 'WHERE · orders.id']);
 });
+
+test('orders combined wildcard outputs by position across both branches', () => {
+  const schema = { sales: ['id', 'cost'], credits: ['fee', 'order_id'] };
+  const sql = 'SELECT * FROM sales UNION ALL SELECT * FROM credits ORDER BY ';
+  for (const key of ['2 DESC NULLS LAST', 'cost']) {
+    const { column } = analyze(sql + key, 'postgresql', schema);
+    assert.deepEqual(column(0).direct, ['sales.id', 'credits.fee']);
+    assert.deepEqual(column(1).direct, ['sales.cost', 'credits.order_id']);
+    assert.deepEqual(column(0).controls, ['ORDER BY · sales.cost', 'ORDER BY · credits.order_id']);
+  }
+  const local = analyze('SELECT * FROM sales UNION ALL (SELECT * FROM credits ORDER BY 2 LIMIT 1)', 'postgresql', schema);
+  assert.deepEqual(local.column(0).controls, ['ORDER BY · credits.order_id']);
+});
+
+test('uses schema order for duplicate JOIN outputs and merged USING positions', () => {
+  const schema = { sales: ['cost', 'id'], credits: ['fee', 'id'] };
+  const joined = analyze('SELECT * FROM sales s JOIN credits c ON s.id=c.id', 'postgresql', schema);
+  assert.deepEqual(joined.column(1).direct, ['sales.id']);
+  assert.deepEqual(joined.column(3).direct, ['credits.id']);
+  const merged = analyze('SELECT * FROM sales JOIN credits USING(id) ORDER BY 3', 'postgresql', schema);
+  assert.deepEqual(merged.column(0).direct, ['sales.id', 'credits.id']);
+  assert.ok(merged.column(0).controls.includes('ORDER BY · credits.fee'));
+});

@@ -27,7 +27,7 @@ export type ProjectionScope = {
   mergesJoinColumns?: boolean;
   using?: string[];
   columnAliases?: string[];
-  set?: { ids: string[]; operators: string[] };
+  set?: { ids: string[]; operators: string[]; orderKeys?: string[] };
 };
 
 export type FlowNode = {
