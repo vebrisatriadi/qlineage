@@ -123,13 +123,17 @@ function relationshipsOf(result: ParseResult, scopes: ComparisonScopes): Compare
     const from = nodes.get(edge.from);
     const to = nodes.get(edge.to);
     const sql = edgeSnippet(edge);
+    const impact = edge.joinClauses?.length ? scopes.get(edge.to)?.impact('JOIN') : undefined;
+    if (impact && edge.kind === 'left') {
+      impact.reason = 'The ON condition controls matches and repetitions. LEFT JOIN keeps unmatched left rows with NULLs on the right. A WHERE filter can remove those rows.';
+    }
     return {
       key: JSON.stringify([from ? nodeKey(from) : edge.from, to ? nodeKey(to) : edge.to]),
       label: (from?.label ?? edge.from) + ' → ' + (to?.label ?? edge.to),
       detail: edge.kind === 'from' ? 'Dependency' : edge.kind === 'filter' ? 'Filter subquery' : edge.kind === 'recursive' ? 'Recursive dependency' : undefined,
       sql,
       signature: JSON.stringify([edge.kind, normalizeSql(sql)]),
-      impact: edge.joinClauses?.length ? scopes.get(edge.to)?.impact('JOIN') : undefined,
+      impact,
     };
   });
 }
@@ -144,7 +148,7 @@ function clausesOf(result: ParseResult, scopes: ComparisonScopes) {
       const { clause, branch, sql } = entry;
       if (clause === 'WINDOW' || (hasBranches && clause !== 'SET')) continue;
       const items = isFilter(clause) ? filters : rows;
-      const contextSql = scope.windowContext(entry);
+      const contextSql = scope.clauseContext(entry);
       items.push({
         key: JSON.stringify([nodeKey(node), clause, branch]),
         label: node.label + ' · ' + (clause === 'SET' ? 'Set operation' : clause),
