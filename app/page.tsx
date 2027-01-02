@@ -42,6 +42,7 @@ const structuredData = {
         'CTE and subquery mapping',
         'Join and column relationship detection',
         'SQL version history and comparison',
+        'Shared schema catalog and schema impact analysis',
       ],
     },
   ],
@@ -131,6 +132,10 @@ export default function Home() {
             <li>
               <h3><Link href="/guide/sql-lineage" prefetch={false}>Inspect dependencies</Link></h3>
               <p>Select a node to see its columns, join conditions, and SQL definition.</p>
+            </li>
+            <li>
+              <h3><Link href="/guide/schema-catalog" prefetch={false}>Preview schema changes</Link></h3>
+              <p>Check a column rename across saved queries and follow the affected outputs back to SQL.</p>
             </li>
             <li>
               <h3><Link href="/guide/compare-sql" prefetch={false}>Compare SQL versions</Link></h3>

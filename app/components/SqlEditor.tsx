@@ -13,9 +13,8 @@ import { findSqlRelationRange } from '../lib/sql-parser';
 
 type SqlNode = Pick<FlowNode, 'kind' | 'label' | 'sql' | 'sqlIdentifier' | 'statementRange'>;
 export type SqlJumpRequest = {
-  node: SqlNode;
   focusEditor: boolean;
-};
+} & ({ node: SqlNode } | { range: { from: number; to: number } });
 
 type SqlEditorProps = {
   value: string;
@@ -213,12 +212,12 @@ export function SqlEditor({ value, darkMode, ready, dialect, workspaceTools, val
     })] : []),
   ], [darkMode, dialect, isInvalid]);
   useEffect(() => {
-    if (!jumpTo || !editorView.current) return;
+    if (!jumpTo) return;
     const frame = window.requestAnimationFrame(() => {
       const view = editorView.current;
       if (!view) return;
-      const range = findNodeRange(view.state.doc.toString(), jumpTo.node);
-      if (!range) return;
+      const range = 'range' in jumpTo ? jumpTo.range : findNodeRange(view.state.doc.toString(), jumpTo.node);
+      if (!range || range.to > view.state.doc.length) return;
       view.dispatch({
         selection: { anchor: range.from, head: range.to },
         effects: EditorView.scrollIntoView(range.from, { y: 'center' }),

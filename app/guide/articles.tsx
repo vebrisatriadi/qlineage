@@ -93,7 +93,7 @@ export const articles: Record<GuideTopic, GuideArticle> = {
         </>,
       },
     ],
-    related: ['sql-lineage', 'cte-lineage', 'sql-support'],
+    related: ['schema-catalog', 'sql-lineage', 'cte-lineage'],
   },
   'cte-lineage': {
     intro: 'A common table expression (CTE) names an intermediate query in a WITH clause. A subquery nests a SELECT inside another statement. QLineage shows how both pass data to later parts of the query.',
@@ -191,6 +191,47 @@ export const articles: Record<GuideTopic, GuideArticle> = {
       },
     ],
     related: ['column-lineage', 'cte-lineage', 'sql-support'],
+  },
+  'schema-catalog': {
+    intro: 'A catalog shares table definitions between saved queries in this browser. Test a revision against their latest drafts before updating the shared definitions.',
+    sections: [
+      {
+        id: 'start',
+        title: 'Link queries to a catalog',
+        content: <>
+          <p>Open <strong>Schema → Schema Catalog</strong>. Choose Create catalog, enter a name and paste or import an ordered JSON schema. Choose <strong>Create and link</strong>. The first revision starts with this query.</p>
+          <pre><code>{'{"orders":["id","amount"],"refunds":["id","fee"]}'}</code></pre>
+          <p>Open another saved query, select the same catalog and choose <strong>Use catalog</strong>. Use search to find a table or column. Enter the exact source labels displayed in the graph. Each local definition replaces the full table in this query. Remove that entry in Schema to inherit the table again.</p>
+        </>,
+      },
+      {
+        id: 'preview',
+        title: 'Test a rename or a column order change',
+        content: <>
+          <p>Try <code>SELECT amount AS revenue FROM orders</code> and <code>SELECT * FROM orders</code> in separate linked queries. Select the amount column, enter net_amount and choose Stage rename. You can also edit Catalog JSON directly. Confirm the rename in the dropdown when the additions and removals describe the same field. Choose <strong>Preview changes</strong>.</p>
+          <p>Look for revenue in the first query and the wildcard output in the second. An added field can make an unqualified reference ambiguous. Reordering wildcard inputs can change positional UNION or INSERT mappings even if the column names are identical.</p>
+          <p>Select a finding to open its SQL. Opening a query closes the preview. Paste the proposed schema again to rerun the review after editing.</p>
+        </>,
+      },
+      {
+        id: 'read',
+        title: 'Read the impact report',
+        content: <>
+          <p>QLineage analyzes the active draft and the latest locally saved drafts linked to the selected catalog. It uses each query’s dialect and local overrides on both sides. Detected changes follow resolved lineage or a change in output order. Potential findings need a check of the reference or its position.</p>
+          <p>Review required includes invalid drafts and unresolved dependencies. A query can have a detected change alongside unresolved references. Check dynamic SQL, incomplete schemas and warehouse-specific syntax in your database before a migration.</p>
+        </>,
+      },
+      {
+        id: 'apply',
+        title: 'Apply and recover',
+        content: <>
+          <p><strong>Apply changes</strong> saves a new catalog revision locally. SQL text and warehouse tables stay under your control. Select an older revision, preview its effects, then apply it to make those definitions current again.</p>
+          <p><Link href="/guide/sql-version-history">SQL history</Link> captures the effective schema at save time. Restore keeps differing table definitions as local overrides. Tables added to the catalog since then remain available.</p>
+          <p><strong>Backup catalog</strong> includes revisions and all linked queries with SQL, notes and history. Import that JSON from the editor to create independent copies. Keep the file private. A workspace backup includes the current query and its catalog. Backup with history also includes the query’s versions.</p>
+        </>,
+      },
+    ],
+    related: ['column-lineage', 'sql-version-history', 'workspace-privacy'],
   },
   'sql-version-history': {
     intro: 'Keep a record of how a saved query evolves. Each version includes the SQL, dialect and source schema used to analyze it.',

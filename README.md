@@ -21,6 +21,7 @@ QLineage turns a SQL statement into an interactive graph of sources, dbt referen
 | **Column context** | Shows projected fields and detected join fields. |
 | **Column lineage** | Select a projected column to see the source columns and intermediate projections that feed its expression. |
 | **Downstream column impact** | Select a source column to find the intermediate and final output columns that use it. |
+| **[Schema Catalog](https://qlineage.app/guide/schema-catalog)** | Share source definitions between queries and preview column changes across their latest drafts. |
 | **[SQL version history](https://qlineage.app/guide/sql-version-history)** | Save a draft with Ctrl/Cmd+S or visualize a changed query. Open History to pin versions, compare two revisions, or restore an earlier query as a new version. |
 | **Version comparison** | Compares filters, joins, grouping, set operations, ordering, limits, and output expressions side by side. |
 | **SQL impact analysis** | Separates changes to individual calculations from possible changes to the rows behind a result. |
@@ -85,6 +86,10 @@ QLineage recognizes common analytics-query constructs across PostgreSQL, Snowfla
 Select a column in **Final output columns** to trace its projection through CTEs and subqueries. Expand **Partial lineage** above the graph to see which SQL dependencies could not be mapped. Column lineage tracks inputs to the selected expression. Use **Trace dependencies** in the inspector to explore table dependencies such as joins and filters.
 
 To see downstream impact, select a table or dbt model on the graph and choose a source column in the inspector. For a CTE or subquery, choose a column and switch to **Downstream**. The inspector lists affected projections and the graph highlights their paths. Unresolved SQL expressions may leave the results incomplete.
+
+Choose **Schema → Schema Catalog** to create or link an ordered JSON catalog. Use the exact graph labels. A query override replaces an entire table. Queries created before catalogs keep their local schemas. **Preview changes** checks each linked draft in its own dialect with both schemas. Confirm renames explicitly. Inspect wildcard positions, dependencies, joins and filters, then click a finding to open its SQL. Incomplete results need manual review. **Apply changes** checks the preview for conflicts and saves a revision in IndexedDB. Load any earlier revision to preview and reapply it.
+
+**Backup catalog** exports all revisions and linked drafts with their histories. Import the JSON into a separate catalog using **Import file**. Backups may contain sensitive SQL. Historical comparisons use the saved effective schema. Restore preserves differing tables as local overrides. Newly added shared tables remain visible.
 
 Open **Schema** to paste or import JSON for the current query. Use the source labels shown on the graph and list columns in source order. For example, `{"sales.orders":["id","user_id","amount"],"users":["id","email"]}` lets QLineage expand simple `SELECT *` projections and resolve unqualified columns when only one known relation contains them. Wildcard modifiers, merged join columns, and inputs with insufficient schema can remain unresolved.
 

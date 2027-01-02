@@ -26,6 +26,11 @@ export const guideTopics = {
     label: 'dbt model lineage',
     description: 'Map dbt ref() and source() calls, trace model columns, and understand when to use compiled SQL or the dbt manifest.',
   },
+  'schema-catalog': {
+    title: 'Preview schema changes across saved SQL queries',
+    label: 'Schema Catalog and impact analysis',
+    description: 'Share ordered source columns across local SQL queries. Check removals, renames, wildcard output and positional writes before applying a schema revision.',
+  },
   'sql-version-history': {
     title: 'Save, compare, and restore SQL versions',
     label: 'SQL version history',

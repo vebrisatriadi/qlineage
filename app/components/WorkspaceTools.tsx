@@ -27,7 +27,8 @@ export function WorkspaceDialog({ title, onClose, children }: { title: string; o
   </dialog>;
 }
 
-export function SchemaDialog({ schema, onSave, onClose }: { schema: RelationSchema; onSave: (schema: RelationSchema) => void; onClose: () => void }) {
+export function SchemaDialog({ schema, catalogName, onCatalog, onSave, onClose }: {
+  schema: RelationSchema; catalogName?: string; onCatalog?: () => void; onSave: (schema: RelationSchema) => void; onClose: () => void }) {
   const [text, setText] = useState(() => Object.keys(schema).length ? JSON.stringify(schema, null, 2) : '');
   const [error, setError] = useState('');
   const [reading, setReading] = useState(false);
@@ -44,6 +45,15 @@ export function SchemaDialog({ schema, onSave, onClose }: { schema: RelationSche
 
   return <WorkspaceDialog title="Local schema" onClose={onClose}>
     <form className="workspace-dialog-content" onSubmit={(event) => { event.preventDefault(); applySchema(); }}>
+      {onCatalog && <div className="workspace-dialog-actions">
+        <label>{catalogName ? 'Shared catalog · ' + catalogName : 'Query schema only'}</label>
+        <button type="button" className="comparison-use-current" disabled={reading} onClick={() => {
+          const current = Object.keys(schema).length ? JSON.stringify(schema, null, 2) : '';
+          if (text !== current && !window.confirm('Discard unapplied local schema edits?')) return;
+          onCatalog();
+        }}>Schema Catalog</button>
+      </div>}
+      {catalogName && <p>Each table below overrides its entire shared definition. Remove a table here to inherit it again.</p>}
       <p id="schema-help">Use the exact relation names shown on the graph and list columns in source order. This schema is saved with the query in this browser.</p>
       <label htmlFor="workspace-schema">Schema JSON</label>
       <textarea id="workspace-schema" ref={input} value={text} rows={8} spellCheck={false}

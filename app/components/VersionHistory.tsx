@@ -1,3 +1,5 @@
+import { catalogSchema, schemaChanges } from '../lib/schema-catalog';
+import type { SchemaCatalog } from '../lib/schema-catalog';
 import { useEffect, useMemo, useState } from 'react';
 import { WorkspaceDialog } from './WorkspaceTools';
 import { downloadWorkspaceBackup, queryHistory } from '../lib/workspace-storage';
@@ -11,13 +13,15 @@ export type ComparisonPair = { baseline: QueryVersion; next: VersionBody & { num
 type Props = {
   queryId: string;
   draft: WorkspaceSnapshot;
+  catalog?: SchemaCatalog;
+  localSchema: WorkspaceSnapshot["schema"];
   save: boolean;
   onClose: () => void;
   onCompare: (pair: ComparisonPair) => void;
   onRestore: (action: { type: 'restore'; number: number }, revision: number) => Promise<void>;
 };
 
-export function VersionHistory({ queryId, draft, save, onClose, onCompare, onRestore }: Props) {
+export function VersionHistory({ queryId, draft, catalog, localSchema, save, onClose, onCompare, onRestore }: Props) {
   const [history, setHistory] = useState<History>();
   const [selectedNumber, setNumber] = useState<number>();
   const [target, setTarget] = useState(0);
@@ -31,6 +35,7 @@ export function VersionHistory({ queryId, draft, save, onClose, onCompare, onRes
   const selected = visible.find(v => v.number === selectedNumber) ?? visible[0];
   const next = versions.find(v => v.number === target);
   const size = useMemo(() => history ? new Blob([JSON.stringify(history)]).size : 0, [history]);
+  const differences = selected && catalog ? schemaChanges(catalogSchema(catalog), selected.schema) : [];
   const duplicate = sameVersion(versions[0], draft);
 
   useEffect(() => {
@@ -47,7 +52,8 @@ export function VersionHistory({ queryId, draft, save, onClose, onCompare, onRes
     setError('');
     try {
       if (action.type === 'restore') {
-        if (window.confirm('Restore v' + action.number + '? Your current SQL will be preserved in history.')) {
+        if (window.confirm('Restore v' + action.number + '? Your current SQL will be preserved in history.' +
+          (differences.length ? ' Review local overrides for ' + differences.map(d => d.table).join(', ') + '.' : ''))) {
           await onRestore({ type: action.type, number: action.number }, history.revision);
         }
         return;
@@ -91,6 +97,11 @@ export function VersionHistory({ queryId, draft, save, onClose, onCompare, onRes
         {selected && <>
           <strong>v{selected.number} · {sqlDialectLabels[selected.dialect]}</strong>
           <pre>{selected.sql}</pre>
+          {differences.length > 0 && <details open>
+            <summary>Schema differences from {catalog?.name}</summary>
+            {differences.map(({ table }) => <p key={table}><strong>{table}</strong> · Catalog [{catalogSchema(catalog)[table]?.join(', ') ?? 'absent'}] → v{selected.number} [{selected.schema[table]?.join(', ') ?? 'absent'}]</p>)}
+            <p>Restore keeps previous definitions as query overrides. New catalog tables continue to be inherited.</p>
+          </details>}
           {selected.restoredFrom && <small>Restored from v{selected.restoredFrom}</small>}
           <form key={selected.number} onSubmit={e => {
             e.preventDefault();
@@ -117,7 +128,7 @@ export function VersionHistory({ queryId, draft, save, onClose, onCompare, onRes
           </div>
         </>}
         <div className="workspace-dialog-actions">
-          <button onClick={() => downloadWorkspaceBackup({ ...draft, savedAt: Date.now(), history })}>Backup with history</button>
+          <button onClick={() => downloadWorkspaceBackup({ ...draft, schema: localSchema, catalog, savedAt: Date.now(), history })}>Backup with history</button>
           <button disabled={busy || !versions.some(v => v.source === 'automatic' && !v.pinned)} onClick={() => {
             if (window.confirm('Delete all unpinned automatic versions?')) void apply({ type: 'clear' });
           }}>Clear automatic history</button>
