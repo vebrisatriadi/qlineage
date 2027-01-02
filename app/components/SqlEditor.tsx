@@ -11,7 +11,7 @@ import type { FlowNode } from '../lib/lineage-types';
 import type { SqlDialect } from '../lib/sql-dialect';
 import { findSqlRelationRange } from '../lib/sql-parser';
 
-type SqlNode = Pick<FlowNode, 'kind' | 'label' | 'sql' | 'sqlIdentifier'>;
+type SqlNode = Pick<FlowNode, 'kind' | 'label' | 'sql' | 'sqlIdentifier' | 'statementRange'>;
 export type SqlJumpRequest = {
   node: SqlNode;
   focusEditor: boolean;
@@ -175,6 +175,9 @@ const editorDialects: Record<SqlDialect, SQLDialect> = {
 const extensions = [sqlFoldExtension, lightTheme, EditorView.contentAttributes.of({ 'aria-label': 'SQL editor' })];
 
 function findNodeRange(sql: string, node: SqlNode) {
+  if (node.statementRange && node.statementRange.end <= sql.length) {
+    return { from: node.statementRange.start, to: node.statementRange.end };
+  }
   if (node.kind === 'cte' || (node.kind === 'source' && node.sqlIdentifier)) {
     return findSqlRelationRange(sql, node.kind, node.sqlIdentifier ?? node.label);
   }

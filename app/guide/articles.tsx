@@ -89,7 +89,7 @@ export const articles: Record<GuideTopic, GuideArticle> = {
           <p>With two joined tables, an unqualified <code>amount</code> can have more than one possible owner. Qualify each column with its relation alias so the trace can identify the source.</p>
           <SqlExample title="Qualify columns from both sides of a join" sql={ambiguityExample} />
           <p>Open <strong>Schema</strong> in the SQL editor and paste or import a JSON object such as <code>{'{"sales.orders":["id","amount","discount"]}'}</code>. Match the source label on the graph and list its columns in order. QLineage uses these lists to expand simple <code>SELECT *</code> and <code>alias.*</code> projections and to resolve unqualified references with a single matching input. The schema stays with the saved query in this browser.</p>
-          <p><strong>Partially resolved</strong> means the inspector found some inputs and flags the ones that need more context. <strong>Unresolved</strong> lists the reasoning for the selected expression. For example, per-column tracing across set operations such as UNION ALL requires additional analysis.</p>
+          <p><strong>Partially resolved</strong> means the inspector found some inputs and flags the ones that need more context. <strong>Unresolved</strong> lists the reasoning for the selected expression. Expand <strong>Lineage analysis</strong> to inspect resolution across projections. Select a result column to review the value sources in each UNION branch. Choose <strong>All dependencies</strong> to highlight filter, join and window inputs on the graph.</p>
         </>,
       },
     ],
@@ -264,10 +264,10 @@ export const articles: Record<GuideTopic, GuideArticle> = {
         title: 'Why is a graph empty or incomplete?',
         content: <>
           <ol>
-            <li>Start with one complete SELECT statement and choose <strong>Visualize</strong>. If the editor reports invalid SQL, check the first message for missing parentheses, a dangling comma, a duplicate CTE name, or a missing ON or USING clause.</li>
+            <li>Enter a SELECT query or separate statements with semicolons and choose <strong>Visualize</strong>. If the editor reports invalid SQL, check the first message for missing parentheses, a dangling comma, a duplicate CTE name, or a missing ON or USING clause.</li>
             <li>If the graph shows <strong>Partial lineage</strong>, expand it to see which query blocks contain dependencies QLineage could not map.</li>
             <li>For a long query, test a smaller SELECT with its FROM clause and add CTEs or joins back one at a time.</li>
-            <li>For dynamic SQL, macros, views, stored procedures, or temporary tables, provide the specific SELECT or expanded definition you want to inspect.</li>
+            <li>Use CREATE TEMP TABLE AS SELECT followed by a query that reads the table to trace a script. For dynamic SQL or stored procedures, supply the expanded statements. Review MERGE, UPDATE and DELETE conditions and branches manually.</li>
             <li>Use <strong>Fit</strong> if the graph has nodes outside the current viewport. Search for a known node name to center it.</li>
           </ol>
         </>,
@@ -276,7 +276,7 @@ export const articles: Record<GuideTopic, GuideArticle> = {
         id: 'schema-and-types',
         title: 'What does a SELECT * warning mean?',
         content: <>
-          <p>A wildcard expands according to the schema. Add the relation’s columns in <strong>Schema</strong> to trace a simple wildcard. Use an explicit column list when the wildcard uses a modifier or the join merges shared fields. A query can still be visualized when validation passes.</p>
+          <p>A wildcard expands according to the schema. Add the relation’s columns in <strong>Schema</strong> to trace a simple wildcard. With schema information, you can also check EXCEPT, EXCLUDE, REPLACE and RENAME. A join with two inputs and USING can merge the shared keys. A query can still be visualized when validation passes.</p>
           <p>If a column is still unresolved, <Link href="/guide/column-lineage#unresolved-columns">check for ambiguous inputs</Link> and qualify the column with its relation alias.</p>
         </>,
       },

@@ -30,8 +30,8 @@ test('ignores relation keywords and subquery syntax in string literals', () => {
   assert.deepEqual(edgeList(result), [['actual_table', 'FINAL OUTPUT', 'from']]);
 });
 
-test('rejects multiple SQL statements without counting semicolons in literals, comments or dbt templates', () => {
-  assert.match(validateSql('SELECT id FROM orders; SELECT price FROM payments;')[0], /one SQL statement/);
+test('splits multiple SQL statements without counting semicolons in literals, comments or dbt templates', () => {
+  assert.deepEqual(validateSql('SELECT id FROM orders; SELECT price FROM payments;'), []);
   assert.match(validateSql("SELECT id FROM orders; 'extra statement'")[0], /one SQL statement/);
   const single = parseValidSql(`
     {{ config(pre_hook='SELECT 1; SELECT 2;') }}
@@ -39,7 +39,7 @@ test('rejects multiple SQL statements without counting semicolons in literals, c
   `);
   assert.deepEqual(edgeList(single), [['orders', 'FINAL OUTPUT', 'from']]);
   const legacy = parseSql('SELECT id FROM orders; SELECT price FROM payments;');
-  assert.match(legacy.relationIssues[0].reason, /one SQL statement/);
+  assert.deepEqual(edgeList(legacy), [['orders', '__statement_1', 'from'], ['payments', 'FINAL OUTPUT', 'from']]);
   const trailing = parseValidSql('SELECT 1 AS amount;;');
   assert.deepEqual(trailing.projections.get('FINAL OUTPUT').columns.map(({ name }) => name), ['amount']);
 });
@@ -71,7 +71,9 @@ test('connects a mixed-case recursive reference back to its own CTE', () => {
   assert.equal(result.recursiveCount, 1);
   assert.ok(result.nodes.find(({ id }) => id === 'counter').isRecursive);
   assert.deepEqual(edgeList(result), [
-    ['counter', 'counter', 'recursive'],
+    ['__branch_0', 'counter', 'from'],
+    ['counter', '__branch_1', 'recursive'],
+    ['__branch_1', 'counter', 'from'],
     ['counter', 'FINAL OUTPUT', 'from'],
   ]);
 });
@@ -138,6 +140,7 @@ test('traces real relation and filter subqueries', () => {
     ['__subquery_1', 'FINAL OUTPUT', 'filter'],
     ['payments', '__subquery_1', 'from'],
     ['__subquery_0', 'FINAL OUTPUT', 'from'],
+    ['__subquery_0', '__subquery_1', 'filter'],
   ]);
 });
 
@@ -179,12 +182,12 @@ test('distinguishes FROM inside expressions from each comma-separated relation',
 
 test('preserves real dependencies and reports unmapped FROM and JOIN relations', () => {
   const result = parseValidSql(`
-    WITH expanded AS (SELECT a.id FROM orders a, UNNEST(a.items) item)
+    WITH expanded AS (SELECT a.id FROM orders a, custom_expansion(a.items) item)
     SELECT id FROM expanded CROSS JOIN TABLE (GENERATOR(ROWCOUNT => 5))
   `);
   assert.deepEqual(edgeList(result), [['orders', 'expanded', 'from'], ['expanded', 'FINAL OUTPUT', 'from']]);
   assert.deepEqual(result.relationIssues.map(({ nodeId }) => nodeId), ['expanded', 'FINAL OUTPUT']);
-  assert.match(result.relationIssues[0].reason, /UNNEST/);
+  assert.match(result.relationIssues[0].reason, /custom_expansion/i);
   assert.match(result.relationIssues[1].reason, /TABLE/);
 });
 
@@ -194,8 +197,9 @@ test('ends a JOIN predicate at a FROM-list comma and keeps scalar subquery depen
     FROM orders o JOIN payments p ON coalesce(o.id, 0) = p.order_id, customers c
   `);
   assert.deepEqual(edgeList(result), [
-    ['archive', 'FINAL OUTPUT', 'from'], ['orders', 'FINAL OUTPUT', 'from'],
+    ['archive', '__subquery_0', 'from'], ['orders', 'FINAL OUTPUT', 'from'],
     ['payments', 'FINAL OUTPUT', 'inner'], ['customers', 'FINAL OUTPUT', 'from'],
+    ['__subquery_0', 'FINAL OUTPUT', 'from'],
   ]);
   assert.equal(result.edges[2].condition, 'coalesce(o.id, 0) = p.order_id');
 });

@@ -208,18 +208,18 @@ test('distinguishes a dbt model from a CTE with the same name', () => {
   assert.equal(trace.columnsByNode.size, 3);
 });
 
-test('keeps ambiguous comma-join fields and set operation inputs unresolved', () => {
+test('keeps comma-join ambiguity and resolves independent union branches', () => {
   const commaJoin = traceColumn(parseSql('SELECT id FROM orders, refunds'), outputId, 0);
   assert.deepEqual(commaJoin.sources, []);
   assert.match(commaJoin.unresolved[0].reason, /more than one relation/);
 
-  const unknownRelation = traceColumn(parseSql('SELECT id FROM orders, UNNEST(orders.tags) tag'), outputId, 0);
+  const unknownRelation = traceColumn(parseSql('SELECT id FROM orders, unknown_function(orders.tags) tag'), outputId, 0);
   assert.deepEqual(unknownRelation.sources, []);
   assert.match(unknownRelation.unresolved[0].reason, /relation.*could not identify/);
 
   const union = traceColumn(parseSql('SELECT id FROM orders UNION ALL SELECT id FROM refunds'), outputId, 0);
-  assert.deepEqual(union.sources, []);
-  assert.match(union.unresolved[0].reason, /set operations/i);
+  assert.deepEqual(union.sources, [{ relation: 'orders', column: 'id' }, { relation: 'refunds', column: 'id' }]);
+  assert.deepEqual(union.unresolved, []);
 });
 
 test('expands qualified and unqualified wildcards in schema order through CTEs', () => {
@@ -246,8 +246,8 @@ test('uses known source schemas to disambiguate unqualified columns conservative
 test('keeps unknown, merged join, and modified wildcards unresolved', () => {
   const schema = { orders: ['id', 'email'], refunds: ['id', 'amount'] };
   for (const query of [
-    'SELECT * FROM orders, other', 'SELECT * FROM orders JOIN refunds USING (id)',
-    'SELECT * EXCEPT (email) FROM orders',
+    'SELECT * FROM orders, other', 'SELECT * FROM orders NATURAL JOIN refunds',
+    'SELECT * EXCEPT (missing) FROM orders',
   ]) {
     const result = applyRelationSchema(parseSql(query), schema);
     assert.equal(traceColumn(result, outputId, 0).name, '*');

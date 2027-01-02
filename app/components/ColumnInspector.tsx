@@ -9,6 +9,8 @@ type ColumnInspectorProps = {
   selectedColumn: number | string | null;
   direction: 'upstream' | 'downstream';
   lineage: ColumnLineage | null;
+  includeControls: boolean;
+  onControlsChange: (value: boolean) => void;
   impact: ColumnImpact | null;
   onSelect: (column: number | string) => void;
   onDirectionChange: (direction: 'upstream' | 'downstream') => void;
@@ -20,9 +22,9 @@ function AffectedColumns({ heading, columns }: { heading: string; columns: Downs
   return <>
     <h5>{heading} ({columns.length})</h5>
     <ul className="column-sources">
-      {columns.map(({ nodeId, index, relation, column, isDuplicate }) => (
+      {columns.map(({ nodeId, index, relation, column, isDuplicate, role }) => (
         <li key={JSON.stringify([nodeId, index])}>
-          <code>{relation}.{column}</code>{isDuplicate && <> (column {index + 1})</>}
+          <code>{relation}.{column}</code>{role && <small> · {role}</small>}{isDuplicate && <> (column {index + 1})</>}
         </li>
       ))}
     </ul>
@@ -30,7 +32,7 @@ function AffectedColumns({ heading, columns }: { heading: string; columns: Downs
 }
 
 export function ColumnInspector({
-  node, sourceColumns, selectedColumn, direction, lineage, impact, onSelect, onDirectionChange, onViewGraph,
+  node, sourceColumns, selectedColumn, direction, lineage, includeControls, onControlsChange, impact, onSelect, onDirectionChange, onViewGraph,
 }: ColumnInspectorProps) {
   const isRoot = node.kind === 'source' || node.kind === 'model';
   const canChangeDirection = !isRoot && node.kind !== 'output';
@@ -71,6 +73,10 @@ export function ColumnInspector({
       {lineage && (
         <div className="column-details" aria-live="polite">
           <h4>Column lineage</h4>
+          {!!lineage.controls.length && <div className="column-direction" role="group" aria-label="Graph dependencies">
+            <button type="button" className="history-button" aria-pressed={!includeControls} onClick={() => onControlsChange(false)}>Direct</button>
+            <button type="button" className="history-button" aria-pressed={includeControls} onClick={() => onControlsChange(true)}>All dependencies</button>
+          </div>}
           <code className="column-expression">{lineage.expression}</code>
           {!!lineage.sources.length && (
             <>
@@ -82,6 +88,18 @@ export function ColumnInspector({
               </ul>
             </>
           )}
+          {!!lineage.controls.length && <>
+            <h5>Row and window dependencies</h5>
+            <ul className="column-sources">
+              {lineage.controls.map(({ role, relation, column }, index) =>
+                <li key={index}>{role} · <code>{relation}.{column}</code></li>)}
+            </ul>
+          </>}
+          {!!lineage.controlIssues.length && <details>
+            <summary>Unresolved row dependencies ({lineage.controlIssues.length})</summary>
+            <ul className="column-issues">{lineage.controlIssues.map(({ context, reason }, index) =>
+              <li key={index}><code>{context}</code><span>{reason}</span></li>)}</ul>
+          </details>}
           {!!lineage.unresolved.length && (
             <>
               <h5>{lineage.sources.length ? 'Partially resolved' : 'Unresolved'}</h5>

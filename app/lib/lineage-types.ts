@@ -5,29 +5,37 @@ export type ColumnInfo = {
   name: string;
 };
 
-export type ProjectionInput = { parts: string[] };
+export type ProjectionInput = { parts: string[]; location?: { nodeId: string; index: number } };
 
 export type ColumnProjection = {
   name: string;
   identifier?: string;
   expression: string;
   inputs: ProjectionInput[];
+  controls?: (ProjectionInput & { role: string })[];
+  exclude?: string[];
+  replacements?: ColumnProjection[];
+  renames?: [string, string][];
   wildcard?: string[];
   issue?: string;
 };
 
 export type ProjectionScope = {
   columns: ColumnProjection[];
-  relations: { nodeId: string; qualifiers: string[] }[];
+  relations: { nodeId: string; qualifiers: string[]; outer?: boolean; membershipOnly?: boolean }[];
   incomplete: boolean;
   mergesJoinColumns?: boolean;
+  using?: string[];
   columnAliases?: string[];
+  set?: { ids: string[]; operators: string[] };
 };
 
 export type FlowNode = {
   id: string;
   label: string;
   sqlIdentifier?: string;
+  writeKind?: string;
+  statementRange?: { start: number; end: number };
   kind: NodeKind;
   isRecursive: boolean;
   sql: string;

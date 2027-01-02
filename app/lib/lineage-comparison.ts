@@ -142,13 +142,13 @@ function clausesOf(result: ParseResult, scopes: ComparisonScopes) {
     const hasBranches = scope.clauses.some(({ clause }) => clause === 'SET');
     for (const entry of scope.clauses) {
       const { clause, branch, sql } = entry;
-      if (clause === 'WINDOW') continue;
+      if (clause === 'WINDOW' || (hasBranches && clause !== 'SET')) continue;
       const items = isFilter(clause) ? filters : rows;
       const contextSql = scope.windowContext(entry);
       items.push({
         key: JSON.stringify([nodeKey(node), clause, branch]),
         label: node.label + ' · ' + (clause === 'SET' ? 'Set operation' : clause),
-        detail: clause === 'SET' ? 'Branches ' + branch + ' and ' + (branch + 1) : hasBranches ? 'Branch ' + branch : undefined,
+        detail: clause === 'SET' ? 'Branches ' + branch + ' and ' + (branch + 1) : node.label.match(/ · (Branch \d+)$/)?.[1],
         sql,
         contextSql,
         signature: normalizeSql(contextSql ?? sql),
