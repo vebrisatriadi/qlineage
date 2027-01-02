@@ -31,6 +31,14 @@ function AffectedColumns({ heading, columns }: { heading: string; columns: Downs
   </>;
 }
 
+const aggregateNotes = {
+  rows: 'COUNT(*) counts input rows, including unmatched rows kept by an outer join.',
+  nonNull: 'COUNT(expression) skips rows where the expression is NULL.',
+  distinct: 'COUNT(DISTINCT) counts unique non-NULL values.',
+  sum: 'SUM includes repeated values. A join with multiple matches can increase their contribution.',
+  distinctSum: 'SUM(DISTINCT) adds each distinct non-NULL value once.',
+};
+
 export function ColumnInspector({
   node, sourceColumns, selectedColumn, direction, lineage, includeControls, onControlsChange, impact, onSelect, onDirectionChange, onViewGraph,
 }: ColumnInspectorProps) {
@@ -78,6 +86,7 @@ export function ColumnInspector({
             <button type="button" className="history-button" aria-pressed={includeControls} onClick={() => onControlsChange(true)}>All dependencies</button>
           </div>}
           <code className="column-expression">{lineage.expression}</code>
+          {lineage.aggregates.map(kind => <p key={kind}>{aggregateNotes[kind]}</p>)}
           {!!lineage.sources.length && (
             <>
               <h5>Source columns</h5>
@@ -110,7 +119,7 @@ export function ColumnInspector({
               </ul>
             </>
           )}
-          {!lineage.sources.length && !lineage.unresolved.length && <p>No source columns in this expression.</p>}
+          {!lineage.sources.length && !lineage.aggregates.length && !lineage.unresolved.length && <p>No source columns in this expression.</p>}
           <button className="history-button view-column-graph" type="button" onClick={onViewGraph}>View on graph</button>
         </div>
       )}

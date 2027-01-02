@@ -7,7 +7,10 @@ export type ColumnInfo = {
 
 export type ProjectionInput = { parts: string[]; ordinal?: number; usingEnd?: number; location?: { nodeId: string; index: number } };
 
+export type AggregateKind = 'rows' | 'nonNull' | 'distinct' | 'sum' | 'distinctSum';
+
 export type ColumnProjection = {
+  aggregates?: AggregateKind[];
   name: string;
   identifier?: string;
   expression: string;

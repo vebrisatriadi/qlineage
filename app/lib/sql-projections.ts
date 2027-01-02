@@ -1,7 +1,7 @@
 import { topLevelTokens } from './query-scopes.ts';
 import { cleanName, hasMultipleStatements, isQuotedIdentifier, maskDbtTemplate, maskSqlQuotes, namedWindows,
   normalizeSql, selectClauses, sqlTokens, stripSqlComments } from './sql-syntax.ts';
-import type { ColumnProjection } from './lineage-types';
+import type { AggregateKind, ColumnProjection } from './lineage-types';
 import type { SqlDialect } from './sql-dialect.ts';
 
 function topLevelSelectList(sql: string) {
@@ -323,7 +323,7 @@ export function readProjection(expression: string, index: number, dialect: SqlDi
     const { direct, controls } = projectionModifiers(value, dialect);
     if (direct !== value) {
       const base = readProjection(direct.trim(), index, dialect);
-      return { name: cleanName(alias ?? value), identifier: alias, expression: value, inputs: base.inputs,
+      return { name: cleanName(alias ?? value), identifier: alias, expression: value, inputs: base.inputs, aggregates: base.aggregates,
         controls: [...(base.controls ?? []), ...controls], issue: base.issue };
     }
   }
@@ -365,10 +365,24 @@ export function readProjection(expression: string, index: number, dialect: SqlDi
   }
 
   const inputs: ColumnProjection['inputs'] = [];
+  const aggregates = new Set<AggregateKind>();
   let issue: string | undefined;
   for (let cursor = 0; cursor < parts.length; cursor++) {
     const token = parts[cursor];
     const word = token.toLowerCase();
+    if (parts[cursor + 1] === '(' && parts[cursor - 1] !== '.') {
+      const argument = parts[cursor + 2]?.toLowerCase();
+      if (word === 'sum') aggregates.add(argument === 'distinct' ? 'distinctSum' : 'sum');
+      if (word === 'count') {
+        if (argument === '*' && parts[cursor + 3] === ')') {
+          aggregates.add('rows');
+          cursor += 2;
+          continue;
+        }
+        if (argument === 'distinct') aggregates.add('distinct');
+        else if (argument && argument !== ')' && !(parts[cursor + 3] === '.' && parts[cursor + 4] === '*')) aggregates.add('nonNull');
+      }
+    }
     if (word === 'as' || token === '::') {
       // Consume a qualified type name, optional precision and common multiword types.
       if (isColumnIdentifier(parts[cursor + 1])) cursor++;
@@ -396,7 +410,8 @@ export function readProjection(expression: string, index: number, dialect: SqlDi
     if (parts[cursor + 1] === '.' && parts[cursor + 2] === '*') continue;
     if (parts[cursor + 1] !== '(' && parts[cursor + 1] !== '=>') inputs.push({ parts: path });
   }
-  return { name, identifier, expression: value, inputs, issue };
+  return { name, identifier, expression: value, inputs, issue,
+    ...(aggregates.size ? { aggregates: [...aggregates] } : {}) };
 }
 
 export function clauseInputs(text: string, role: string, dialect: SqlDialect): ControlInput[] {
