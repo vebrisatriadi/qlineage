@@ -211,3 +211,80 @@ export function joinPredicate(sql: string, start: number) {
   const value = sql.slice(contentStart, end).trim();
   return clause && value ? { clause, value } : undefined;
 }
+
+export function cleanName(value: string) { return value.replace(/["'`]/g, '').trim(); }
+
+export function isQuotedIdentifier(value: string) {
+  return value.startsWith('"') || value.startsWith('`');
+}
+
+function maskSqlTokens(sql: string, kind: 'quoted' | 'comment', character: string, include?: (token: string) => boolean) {
+  let output = '', cursor = 0;
+  for (const token of sqlTokens(sql)) {
+    if (token.kind !== kind || (include && !include(token.text))) continue;
+    output += sql.slice(cursor, token.start) + token.text.replace(/[^\r\n]/g, character);
+    cursor = token.end;
+  }
+  return output + sql.slice(cursor);
+}
+
+export function maskSqlQuotes(sql: string) {
+  return maskSqlTokens(sql, 'quoted', '~');
+}
+
+export function maskDbtTemplate(sql: string) {
+  let output = '';
+  let index = 0;
+  while (index < sql.length) {
+    const opener = sql.slice(index, index + 2);
+    if (opener !== '{{' && opener !== '{%') {
+      output += sql[index];
+      index += 1;
+      continue;
+    }
+
+    const closers = [opener === '{{' ? '}}' : '%}'];
+    let cursor = index + 2;
+    while (cursor < sql.length && closers.length) {
+      const token = sql.slice(cursor, cursor + 2);
+      if (token === '{{' || token === '{%') {
+        closers.push(token === '{{' ? '}}' : '%}');
+        cursor += 2;
+      } else if (token === closers.at(-1)) {
+        closers.pop();
+        cursor += 2;
+      } else {
+        cursor += 1;
+      }
+    }
+    const template = sql.slice(index, cursor);
+    const mask = template.replace(/[^\r\n]/g, ' ');
+    output += /^\{\{\s*(?:ref|source)\s*\(/i.test(template) ? 'x' + mask.slice(1) : mask;
+    index = cursor;
+  }
+  return output;
+}
+
+// The input has already had comments, literals and template blocks masked.
+export function hasMultipleStatements(syntax: string) {
+  if (!syntax.includes(';')) return false;
+  let depth = 0;
+  let hasStatement = false;
+  let pastSeparator = false;
+  for (const char of syntax) {
+    if (depth === 0 && char === ';') {
+      pastSeparator = hasStatement;
+      continue;
+    }
+    if (/\s/.test(char)) continue;
+    if (pastSeparator) return true;
+    hasStatement = true;
+    if (char === '(' || char === '[') depth++;
+    if (char === ')' || char === ']') depth = Math.max(0, depth - 1);
+  }
+  return false;
+}
+
+export function stripSqlComments(sql: string) {
+  return maskSqlTokens(sql, 'comment', ' ');
+}

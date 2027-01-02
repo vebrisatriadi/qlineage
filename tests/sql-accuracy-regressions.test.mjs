@@ -102,3 +102,56 @@ test('source fields match parsed inputs and exclude syntax, literals and implici
   const source = graph.nodes.find(node => node.id === 'sales');
   assert.deepEqual(source.fields.map(field => field.name), ['amount', 'active', 'tax', 'paid', 'happened_at']);
 });
+
+test('requires a schema when an unexpanded star could duplicate an explicit output', () => {
+  const sql = 'WITH a AS (SELECT *, price AS id FROM orders) SELECT id FROM a';
+  for (const schema of [{}, { orders: ['id', 'price'] }]) {
+    const graph = applyRelationSchema(parseSql(sql), schema);
+    const output = graph.nodes.find(node => node.kind === 'output');
+    const trace = traceColumn(graph, output.id, 0);
+    assert.deepEqual(trace.sources, []);
+    assert.match(trace.unresolved[0].reason, /schema|more than once/i);
+  }
+  assert.deepEqual(analyze(sql, 'postgresql', { orders: ['price'] }).column(0).direct, ['orders.price']);
+});
+
+test('resolves nested correlation to the nearest visible alias, including a grandparent', () => {
+  const sql = 'SELECT (SELECT (SELECT o.id FROM items i) FROM payments p) AS x FROM orders o';
+  assert.deepEqual(analyze(sql).column(0).direct, ['orders.id']);
+  assert.deepEqual(analyze(sql.replace('payments p', 'payments o')).column(0).direct, ['payments.id']);
+  assert.deepEqual(analyze(sql.replace('items i', 'items o')).column(0).direct, ['items.id']);
+});
+
+test('keeps reused aliases local to sibling CTEs across SQL dialects', () => {
+  const sql = `WITH billed AS (SELECT x.id, SUM(x.price) AS total FROM sales x GROUP BY x.id),
+    paid AS (SELECT x.id, SUM(x.cash) AS total FROM payments x GROUP BY x.id)
+    SELECT b.total - p.total AS balance FROM billed b JOIN paid p ON b.id = p.id`;
+  for (const dialect of ['postgresql', 'bigquery', 'snowflake', 'redshift', 'databricks', 'clickhouse', 'generic']) {
+    const { column, output } = analyze(sql, dialect);
+    assert.equal(output.fields[0].name, 'balance', dialect);
+    assert.deepEqual(column(0).direct, ['sales.price', 'payments.cash'], dialect);
+    assert.deepEqual(column(0).controls.map(value => value.split(' · ')[1]).sort(),
+      ['payments.id', 'payments.id', 'sales.id', 'sales.id'], dialect);
+  }
+});
+
+test('retains quoted case and duplicate output positions in indexed CTE lookups', () => {
+  const prefix = 'WITH q AS (SELECT price AS Total, qty AS "total", tax AS "TOTAL" FROM sales) ';
+  const { column } = analyze(prefix + 'SELECT "Total", "total", "TOTAL" FROM q');
+  assert.deepEqual(column(0).direct, ['sales.price']);
+  assert.deepEqual(column(1).direct, ['sales.qty']);
+  assert.deepEqual(column(2).direct, ['sales.tax']);
+  const graph = parseSql(prefix + 'SELECT total FROM q');
+  const output = graph.nodes.find(node => node.kind === 'output');
+  const trace = traceColumn(graph, output.id, 0);
+  assert.deepEqual(trace.sources, []);
+  assert.match(trace.unresolved[0].reason, /more than once/i);
+});
+
+test('preserves the role of a filter that references a grandparent', () => {
+  const sql = `SELECT (SELECT (SELECT i.price FROM items i WHERE i.order_id = o.id)
+    FROM payments p) AS cost FROM orders o`;
+  const { direct, controls } = analyze(sql).column(0);
+  assert.deepEqual(direct, ['items.price']);
+  assert.deepEqual(controls, ['WHERE · items.order_id', 'WHERE · orders.id']);
+});
