@@ -60,7 +60,16 @@ function createColumnResolver(result: ParseResult) {
     const issues: ColumnIssue[] = [];
     if (!role && column.issue) issues.push({ context: column.name, reason: column.issue });
 
-    const references = role ? column.controls?.filter(input => input.role === role) ?? [] : column.inputs;
+    const references = role ? (column.controls ?? []).flatMap((input) => {
+      if (input.role !== role) return [];
+      if (input.ordinal === undefined) return [input];
+      const projected = scope.columns[input.ordinal - 1];
+      if (!projected || projected.issue || scope.columns.slice(0, input.ordinal).some(c => c.wildcard)) {
+        issues.push({ context: input.parts[0], reason: 'The output position could not be resolved.' });
+        return [];
+      }
+      return projected.inputs;
+    }) : column.inputs;
     for (const reference of references) {
       const { parts, location } = reference;
       if (location) {
@@ -83,8 +92,28 @@ function createColumnResolver(result: ParseResult) {
         issues.push({ context, reason: 'The query has a relation that the column tracer could not identify.' });
         continue;
       }
-      if (!qualifier.length && scope.using?.some(name => sameIdentifier(name, identifier)) && scope.relations.length === 2) {
-        for (const relation of scope.relations) {
+      const relations = reference.usingEnd ? scope.relations.slice(0, reference.usingEnd) : scope.relations;
+      const candidates = relations.filter((relation) => {
+        if (qualifier.length) return relation.qualifiers.some((value) => qualifiedMatch(value, qualifier));
+        if (relation.outer || (relation.membershipOnly && !role)) return false;
+        const projection = result.projections.get(relation.nodeId);
+        if (projection) return projection.columns.some((field) => field.name === '*' ||
+          (field.identifier && sameIdentifier(field.identifier, identifier)));
+        const provided = result.sourceColumns?.get(relation.nodeId);
+        return !provided || matchingSourceColumns(provided, identifier).length > 0;
+      });
+      if (!qualifier.length && scope.using?.some(name => sameIdentifier(name, identifier))) {
+        // A USING join merges exactly one key on its left with the key
+        // on its right. A subsequent ON join may introduce a separate key.
+        const rights = relations.filter(r => r.usingKeys?.some(key => sameIdentifier(key, identifier)));
+        const left = candidates.filter(r => !rights.includes(r));
+        if (left.length !== 1 || !rights.length || relations.indexOf(left[0]) > relations.indexOf(rights[0])) {
+          issues.push({ context, reason: left.length > 1
+            ? 'This reference could come from more than one relation.'
+            : 'Missing or ambiguous USING column in the input relations.' });
+          continue;
+        }
+        for (const relation of [...left, ...rights]) {
           const qualified = relation.qualifiers[0];
           const key = JSON.stringify([relation.nodeId, nodeId]);
           const edgeId = edges.get(key);
@@ -103,15 +132,6 @@ function createColumnResolver(result: ParseResult) {
         }
         continue;
       }
-      const candidates = scope.relations.filter((relation) => {
-        if (qualifier.length) return relation.qualifiers.some((value) => qualifiedMatch(value, qualifier));
-        if (relation.outer || (relation.membershipOnly && !role)) return false;
-        const projection = result.projections.get(relation.nodeId);
-        if (projection) return projection.columns.some((field) => field.name === '*' ||
-          (field.identifier && sameIdentifier(field.identifier, identifier)));
-        const provided = result.sourceColumns?.get(relation.nodeId);
-        return !provided || matchingSourceColumns(provided, identifier).length > 0;
-      });
       if (candidates.length !== 1) {
         issues.push({ context, reason: candidates.length > 1
           ? 'This reference could come from more than one relation.'
