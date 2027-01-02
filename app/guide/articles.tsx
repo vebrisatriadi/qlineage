@@ -192,9 +192,49 @@ export const articles: Record<GuideTopic, GuideArticle> = {
     ],
     related: ['column-lineage', 'cte-lineage', 'sql-support'],
   },
+  'sql-version-history': {
+    intro: 'Keep a record of how a saved query evolves. Each version includes the SQL, dialect and source schema used to analyze it.',
+    sections: [
+      {
+        id: 'save',
+        title: 'Save a version',
+        content: <>
+          <p>Choose <strong>Save version</strong> or press Ctrl+S (⌘S on Mac) to capture a draft with an optional note. You can save work in progress, including SQL that still needs corrections.</p>
+          <p>Successful visualization saves a version automatically when the SQL, dialect or schema differs from the latest version. Autosave updates the draft while you type. When you first open an older workspace, History recovers the last graph SQL and the draft if they differ.</p>
+        </>,
+      },
+      {
+        id: 'review',
+        title: 'Review two versions',
+        content: <>
+          <p>Open <strong>History</strong>, select a baseline and choose another version or the current draft. Choose <strong>Compare versions</strong> to see which outputs may change. Each side uses its own saved schema and dialect.</p>
+          <p>Use <strong>SQL diff</strong> to inspect line edits, including drafts with validation errors. <strong>Graph diff</strong> shows upstream and downstream relations. Select a node or connection to inspect the SQL on each side. See the <Link href="/guide/compare-sql">comparison example</Link> for row and column impacts.</p>
+        </>,
+      },
+      {
+        id: 'restore',
+        title: 'Restore a previous calculation',
+        content: <p>Preview the SQL and confirm <strong>Restore</strong>. QLineage saves a changed draft before adding the restored version to the timeline. It resets the layout and rebuilds the graph for valid SQL. Correct any validation errors in restored drafts and choose Visualize.</p>,
+      },
+      {
+        id: 'storage',
+        title: 'Manage browser storage and backups',
+        content: <>
+          <p>History keeps the newest 50 unpinned automatic versions per query. Pin a version to keep it during cleanup. Manual versions and restores remain until deleted. Deleting a query removes its history.</p>
+          <p>Use <strong>Backup with history</strong> in History before clearing browser storage or switching devices. This file includes earlier SQL, notes and schemas. Import the JSON using <strong>Import file</strong> to create a separate query. The graph menu also offers a backup of the current draft alone.</p>
+        </>,
+      },
+    ],
+    related: ['compare-sql', 'workspace-privacy', 'column-lineage'],
+  },
   'compare-sql': {
     intro: 'Compare two SQL versions by the dependencies and expressions they change. This is useful in code reviews when a small change to a filter or join can alter a metric.',
     sections: [
+      {
+        id: 'saved-versions',
+        title: 'Start from history',
+        content: <p>From <Link href="/guide/sql-version-history">History</Link>, choose a baseline and a target. Open Compare versions for impact analysis, switch to SQL diff for the exact edits, or select Graph diff to review dependencies.</p>,
+      },
       {
         id: 'run-comparison',
         title: 'Compare a baseline and a revision',

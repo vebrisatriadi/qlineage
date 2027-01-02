@@ -1,3 +1,5 @@
+import { initialHistory, isHistory, restoredSnapshot, sameVersion, updateHistory } from './query-history.ts';
+import type { History, HistoryAction } from './query-history.ts';
 import { isRelationSchema } from './relation-schema.ts';
 import type { RelationSchema } from './relation-schema.ts';
 import { defaultSqlDialect, isSqlDialect } from './sql-dialect.ts';
@@ -28,7 +30,7 @@ export type WorkspaceLibrary = { activeId: string; queries: WorkspaceQuery[] };
 export type WorkspaceSelection = { library: WorkspaceLibrary; snapshot: WorkspaceSnapshot };
 export type WorkspaceAction =
   | { type: 'open'; id: string }
-  | { type: 'create'; name: string }
+  | { type: 'create'; name: string; backup?: { snapshot: WorkspaceSnapshot; history: History } }
   | { type: 'rename'; name: string }
   | { type: 'delete' };
 
@@ -36,6 +38,7 @@ const databaseName = 'qlineage-workspace';
 const storeName = 'snapshots';
 const libraryKey = 'library';
 const legacySnapshotKey = 'active';
+const historyKey = (id: string) => 'history:' + id;
 const queryKey = (id: string) => `query:${id}`;
 
 function emptySnapshot(): WorkspaceSnapshot {
@@ -72,9 +75,22 @@ function readSnapshot(value: unknown): WorkspaceSnapshot | null {
   };
 }
 
+export function parseHistoryBackup(text: string) {
+  try {
+    const data = JSON.parse(text);
+    const snapshot = readSnapshot(data);
+    if (!snapshot || data.version !== 2 || !isHistory(data.history)) return null;
+    return { snapshot, history: data.history as History };
+  } catch {
+    return null;
+  }
+}
+
 export function parseWorkspaceSnapshot(value: string): WorkspaceSnapshot | null {
   try {
-    return readSnapshot(JSON.parse(value));
+    const data = JSON.parse(value);
+    if (data && typeof data === 'object' && 'history' in data && (data.version !== 2 || !isHistory(data.history))) return null;
+    return readSnapshot(data);
   } catch {
     return null;
   }
@@ -110,6 +126,14 @@ async function writeTransaction<T>(run: (store: IDBObjectStore, done: (value: T)
   }
 }
 
+function migrateHistory(store: IDBObjectStore, id: string, snapshot: WorkspaceSnapshot) {
+  const key = historyKey(id);
+  const request = store.getKey(key);
+  request.onsuccess = () => {
+    if (request.result === undefined) store.put(initialHistory(snapshot), key);
+  };
+}
+
 export function loadWorkspaceLibrary() {
   return writeTransaction<WorkspaceSelection>((store, done, fail) => {
     const index = store.get(libraryKey);
@@ -119,7 +143,10 @@ export function loadWorkspaceLibrary() {
         const active = store.get(queryKey(library.activeId));
         active.onsuccess = () => {
           const snapshot = readSnapshot(active.result);
-          if (snapshot) done({ library, snapshot });
+          if (snapshot) {
+            migrateHistory(store, library.activeId, snapshot);
+            done({ library, snapshot });
+          }
           else fail('The active local query could not be read.');
         };
         return;
@@ -132,6 +159,7 @@ export function loadWorkspaceLibrary() {
         const migrated = { activeId: 'initial', queries: [{ id: 'initial', name: recovered ? 'Previous workspace' : 'Untitled query' }] };
         store.put(snapshot, queryKey(migrated.activeId));
         store.put(migrated, libraryKey);
+        migrateHistory(store, migrated.activeId, snapshot);
         if (recovered) store.delete(legacySnapshotKey);
         done({ library: migrated, snapshot });
       };
@@ -139,7 +167,7 @@ export function loadWorkspaceLibrary() {
   });
 }
 
-export function saveWorkspace(id: string, snapshot: WorkspaceSnapshot) {
+export function saveWorkspace(id: string, snapshot: WorkspaceSnapshot, expected?: number) {
   return writeTransaction<boolean>((store, done, fail) => {
     const key = queryKey(id);
     const previous = store.get(key);
@@ -149,14 +177,14 @@ export function saveWorkspace(id: string, snapshot: WorkspaceSnapshot) {
         fail('This query is no longer available in local storage.');
         return;
       }
-      const canSave = stored.savedAt <= snapshot.savedAt;
+      const canSave = expected === undefined ? stored.savedAt <= snapshot.savedAt : stored.savedAt === expected;
       if (canSave) store.put(snapshot, key);
       done(canSave);
     };
   });
 }
 
-export function manageWorkspaceQuery(id: string, draft: WorkspaceSnapshot | null, action: WorkspaceAction) {
+export function manageWorkspaceQuery(id: string, draft: WorkspaceSnapshot | null, action: WorkspaceAction, expected?: number) {
   const newId = action.type === 'create' ? crypto.randomUUID() : '';
   return writeTransaction<WorkspaceSelection>((store, done, fail) => {
     const index = store.get(libraryKey);
@@ -173,7 +201,7 @@ export function manageWorkspaceQuery(id: string, draft: WorkspaceSnapshot | null
           fail('This query could not be read from local storage.');
           return;
         }
-        if (draft && draft.savedAt < stored.savedAt && action.type !== 'delete') {
+        if ((expected !== undefined && stored.savedAt !== expected) || (draft && draft.savedAt < stored.savedAt)) {
           fail('A newer draft was saved in another tab. Try again or download a backup of this draft.');
           return;
         }
@@ -186,7 +214,8 @@ export function manageWorkspaceQuery(id: string, draft: WorkspaceSnapshot | null
         if (action.type !== 'delete' && snapshot !== stored) store.put(snapshot, queryKey(id));
         switch (action.type) {
           case 'create': {
-            const next = emptySnapshot();
+            const next = action.backup ? { ...action.backup.snapshot, savedAt: Date.now() } : emptySnapshot();
+            store.put(action.backup?.history ?? initialHistory(next), historyKey(newId));
             store.put(next, queryKey(newId));
             finish(newId, [...library.queries, { id: newId, name: action.name }], next);
             break;
@@ -213,7 +242,11 @@ export function manageWorkspaceQuery(id: string, draft: WorkspaceSnapshot | null
                 fail('The selected query could not be read from local storage.');
                 return;
               }
-              if (action.type === 'delete') store.delete(queryKey(id));
+              if (action.type === 'delete') {
+                store.delete(queryKey(id));
+                store.delete(historyKey(id));
+              }
+              migrateHistory(store, targetId, next);
               finish(targetId, queries, next);
             };
             break;
@@ -224,7 +257,47 @@ export function manageWorkspaceQuery(id: string, draft: WorkspaceSnapshot | null
   });
 }
 
-export function downloadWorkspaceBackup(snapshot: WorkspaceSnapshot) {
+export function queryHistory(id: string, change?: { action: HistoryAction; revision?: number; draft?: WorkspaceSnapshot; expected?: number }) {
+  return writeTransaction<{ history: History; restored?: WorkspaceSnapshot }>((store, done, fail) => {
+    const current = store.get(queryKey(id));
+    current.onsuccess = () => {
+      const stored = readSnapshot(current.result);
+      if (!stored) return fail('Query unavailable. Reload the workspace.');
+      const request = store.get(historyKey(id));
+      request.onsuccess = () => {
+        const history = request.result ?? initialHistory(stored);
+        if (!isHistory(history)) return fail('Cannot read local version history.');
+        if (!change) return done({ history });
+        if ((change.revision !== undefined && history.revision !== change.revision)
+          || (change.expected !== undefined && change.expected !== stored.savedAt)) {
+          return fail('Another tab saved changes. Back up your draft and reopen the query.');
+        }
+        try {
+          const { action, draft } = change;
+          let next = history;
+          let restored: WorkspaceSnapshot | undefined;
+          if (action.type === 'restore') {
+            if (!draft) return fail('The current draft is required for restore.');
+            if (draft.sql.trim() && !sameVersion(history.versions[0], draft)) {
+              next = updateHistory(next, { type: 'manual', body: draft, message: 'Draft before restore' });
+            }
+            next = updateHistory(next, action);
+            restored = restoredSnapshot(next, draft);
+            store.put(restored, queryKey(id));
+          } else {
+            next = updateHistory(history, action);
+          }
+          if (next !== history) store.put(next, historyKey(id));
+          done({ history: next, restored });
+        } catch {
+          fail('Unable to update history. Reopen History and try again.');
+        }
+      };
+    };
+  });
+}
+
+export function downloadWorkspaceBackup(snapshot: WorkspaceSnapshot & { history?: History }) {
   const blob = new Blob([JSON.stringify(snapshot, null, 2)], { type: 'application/json' });
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');

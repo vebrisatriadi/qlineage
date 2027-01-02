@@ -689,3 +689,48 @@
 }
 .lineage-summary summary strong { color: var(--ink); }
 .lineage-warning li button { max-width: 100%; height: auto; white-space: normal; overflow-wrap: anywhere; }
+
+.version-actions, .diff-controls, .version-panel form {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px;
+}
+.version-actions { margin-inline-start: auto; }
+.version-panel { min-width: 0; }
+.version-panel input, .version-panel select, .version-panel button:not(.run-button),
+.diff-controls button, .graph-diff button {
+  min-width: 0; padding: 8px 10px; font-size: .8125rem; color: var(--ink);
+  border: 1px solid var(--line); background: var(--panel); border-radius: 7px;
+}
+.version-panel input, .version-panel form label { flex: 1; min-width: 8rem; }
+.version-panel label { display: grid; gap: 5px; }
+.version-list { display: grid; gap: 6px; max-height: 24dvh; overflow: auto; }
+.version-list button { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 4px 10px; text-align: left; }
+.version-list span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.version-list small { grid-column: 1/-1; color: var(--muted); }
+.version-panel pre, .sql-diff {
+  margin: 0; overflow: auto; max-height: 24dvh; padding: 10px; background: var(--paper);
+  border: 1px solid var(--line); border-radius: 7px; font: .8125rem/1.6 monospace;
+}
+.version-panel button[aria-pressed=true], .diff-controls button[aria-pressed=true] {
+  background: var(--mint); border-color: var(--green);
+}
+.diff-controls { padding-block: 12px; font-size: .8125rem; }
+.diff-controls label { display: flex; align-items: center; gap: 4px; }
+.diff-controls span { padding: 4px 8px; border-radius: 5px; }
+.sql-diff { max-height: 48dvh; padding: 0; }
+.sql-diff .split { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); }
+.sql-diff code { display: flex; min-height: 1.6em; white-space: pre-wrap; overflow-wrap: anywhere; }
+.sql-diff b { flex: 0 0 4.5em; color: var(--muted); text-align: right; padding-right: 10px; user-select: none; }
+.sql-diff [data-hunk]:focus { outline: 2px solid var(--green); outline-offset: -2px; }
+.graph-diff { max-height: 38dvh; overflow: auto; margin-bottom: 12px; }
+.graph-diff > div { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 6px; margin-bottom: 8px; }
+.graph-diff button { overflow-wrap: anywhere; white-space: pre-wrap; }
+.graph-diff small { display: block; font-size: .6875rem; font-weight: bold; }
+.graph-diff button[aria-pressed=true] { outline: 2px solid currentColor; outline-offset: -3px; }
+.comparison-dialog .added { background: color-mix(in srgb,#28ab5a 17%,var(--panel)); border-color: #38955c; }
+.comparison-dialog .removed { background: color-mix(in srgb,#ea5242 16%,var(--panel)); border-color: #d45140; }
+.comparison-dialog .modified { background: color-mix(in srgb,#f1a023 21%,var(--panel)); border-color: #cb8426; }
+@media(max-width: 550px) {
+  .version-panel form { display: grid; }
+  .graph-diff button { padding-inline: 3px; font-size: .75rem; }
+  .sql-diff b { flex-basis: 3em; padding-right: 4px; }
+}

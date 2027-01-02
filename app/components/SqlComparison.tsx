@@ -1,6 +1,8 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
+import type { ComparisonPair } from './VersionHistory';
+import { GraphDiff, SqlDiff } from './VersionDiff';
 import { compareSqlVersions } from '../lib/lineage-comparison';
 import type { AffectedOutput, ChangeType, LineageChange, LineageComparison } from '../lib/lineage-comparison';
 import type { RelationSchema } from '../lib/relation-schema';
@@ -8,6 +10,7 @@ import { sqlDialectLabels } from '../lib/sql-dialect';
 import type { SqlDialect } from '../lib/sql-dialect';
 
 type SqlComparisonProps = {
+  pair?: ComparisonPair;
   currentSql: string;
   schema: RelationSchema;
   dialect: SqlDialect;
@@ -126,14 +129,23 @@ function OutputImpacts({ impacts }: { impacts: AffectedOutput[] }) {
   </section>;
 }
 
-export function SqlComparison({ currentSql, schema, dialect, onClose }: SqlComparisonProps) {
+export function SqlComparison({ pair, currentSql, schema, dialect, onClose }: SqlComparisonProps) {
   const dialog = useRef<HTMLDialogElement>(null);
   const baselineEditor = useRef<HTMLTextAreaElement>(null);
   const nextEditor = useRef<HTMLTextAreaElement>(null);
-  const [baselineSql, setBaselineSql] = useState('');
-  const [nextSql, setNextSql] = useState(currentSql);
-  const [attempt, setAttempt] = useState<ReturnType<typeof compareSqlVersions> | null>(null);
+  const [baselineSql, setBaselineSql] = useState(pair?.baseline.sql ?? '');
+  const [nextSql, setNextSql] = useState(pair?.next.sql ?? currentSql);
+  const [workspaceNext, setWorkspaceNext] = useState(false);
 
+  const baseline = pair?.baseline;
+  const revision = workspaceNext ? undefined : pair?.next;
+  function analyze() {
+    return compareSqlVersions(baselineSql, nextSql, revision?.schema ?? schema, revision?.dialect ?? dialect,
+      baseline?.schema ?? schema, baseline?.dialect ?? dialect);
+  }
+  const [attempt, setAttempt] = useState<ReturnType<typeof compareSqlVersions> | null>(() => pair ? analyze() : null);
+
+  const [view, setView] = useState(attempt && !attempt.comparison ? 'SQL diff' : 'Impact analysis');
   useEffect(() => {
     const element = dialog.current;
     if (!element) return;
@@ -143,7 +155,8 @@ export function SqlComparison({ currentSql, schema, dialect, onClose }: SqlCompa
   }, []);
 
   function runComparison() {
-    const result = compareSqlVersions(baselineSql, nextSql, schema, dialect);
+    const result = analyze();
+    setView(result.comparison ? 'Impact analysis' : 'SQL diff');
     setAttempt(result);
     if (result.baselineErrors.length) baselineEditor.current?.focus();
     else if (result.nextErrors.length) nextEditor.current?.focus();
@@ -167,10 +180,12 @@ export function SqlComparison({ currentSql, schema, dialect, onClose }: SqlCompa
         <header className="comparison-header">
           <div>
             <h2 id="comparison-title">Compare SQL versions</h2>
-            <p>Analyzing both versions as {sqlDialectLabels[dialect]}.</p>
+            {baseline ? <p>v{baseline.number} ({sqlDialectLabels[baseline.dialect]}) → {revision?.number ? 'v' + revision.number : 'Draft'} ({sqlDialectLabels[revision?.dialect ?? dialect]})</p>
+            : <p>Analyzing both versions as {sqlDialectLabels[dialect]}.</p>}
           </div>
           <button className="sidebar-icon-button" type="button" onClick={onClose} aria-label="Close SQL comparison">×</button>
         </header>
+
         <form
           onSubmit={(event) => { event.preventDefault(); runComparison(); }}
           onKeyDown={(event) => {
@@ -205,12 +220,18 @@ export function SqlComparison({ currentSql, schema, dialect, onClose }: SqlCompa
             </div>
           </div>
           <footer className="comparison-actions">
-            <button className="comparison-use-current" type="button" onClick={() => { setNextSql(currentSql); setAttempt(null); }}>
+            <button className="comparison-use-current" type="button" onClick={() => { setWorkspaceNext(true); setNextSql(currentSql); setAttempt(null); }}>
               Use workspace SQL
             </button>
             <button className="run-button" type="submit" aria-keyshortcuts="Control+Enter Meta+Enter">Compare versions</button>
           </footer>
         </form>
+        {attempt && <div className="diff-controls comparison-section">
+          {['SQL diff', 'Impact analysis', 'Graph diff'].map(name => <button key={name} aria-pressed={view === name}
+            disabled={!comparison && name !== 'SQL diff'} onClick={() => setView(name)}>{name}</button>)}
+        </div>}
+        {attempt && view === 'SQL diff' && <SqlDiff before={baselineSql} after={nextSql} />}
+        {attempt?.graph && view === 'Graph diff' && <GraphDiff graph={attempt.graph} />}
         <div role="status" aria-atomic="true">
           {comparison && (
             <p className="comparison-summary">
@@ -220,7 +241,7 @@ export function SqlComparison({ currentSql, schema, dialect, onClose }: SqlCompa
             </p>
           )}
         </div>
-        {comparison && (totalChanges > 0 || impactCount > 0) && (
+        {view === 'Impact analysis' && comparison && (totalChanges > 0 || impactCount > 0) && (
           <div className="comparison-results">
             <PotentialOutputs outputs={comparison.potentialOutputs} />
             <ChangeList title="Filters" changes={comparison.filters} />

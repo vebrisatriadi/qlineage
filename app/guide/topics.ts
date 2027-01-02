@@ -26,6 +26,11 @@ export const guideTopics = {
     label: 'dbt model lineage',
     description: 'Map dbt ref() and source() calls, trace model columns, and understand when to use compiled SQL or the dbt manifest.',
   },
+  'sql-version-history': {
+    title: 'Save, compare, and restore SQL versions',
+    label: 'SQL version history',
+    description: 'Keep local SQL history per query, review text and lineage changes, restore a previous draft, and transfer versions using a JSON backup.',
+  },
   'compare-sql': {
     title: 'Compare SQL query versions',
     label: 'SQL version comparison',
