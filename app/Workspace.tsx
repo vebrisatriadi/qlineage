@@ -3,6 +3,9 @@
 import { ChangeEvent, MouseEvent as ReactMouseEvent, WheelEvent as ReactWheelEvent, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { SqlEditor } from './components/SqlEditor';
 import type { SqlJumpRequest } from './components/SqlEditor';
+import { CatalogDialog } from './components/CatalogDialog';
+import { catalogSchema, effectiveSchema } from './lib/schema-catalog';
+import type { SqlRange } from './lib/schema-impact';
 import { VersionHistory } from './components/VersionHistory';
 import type { ComparisonPair } from './components/VersionHistory';
 import { SqlComparison } from './components/SqlComparison';
@@ -21,7 +24,7 @@ import type { SqlDialect } from './lib/sql-dialect';
 import { findSelectStarWarnings } from './lib/sql-lint';
 import { parseSql, validateSql } from './lib/sql-parser';
 import { breakableIdentifier, kindLabel } from './lib/lineage-types';
-import { downloadWorkspaceBackup, loadWorkspaceLibrary, manageWorkspaceQuery, parseHistoryBackup, queryHistory, parseWorkspaceSnapshot, saveWorkspace } from './lib/workspace-storage';
+import { downloadWorkspaceBackup, loadWorkspaceLibrary, manageWorkspaceQuery, parseCatalogBackup, parseHistoryBackup, queryHistory, parseWorkspaceSnapshot, saveWorkspace } from './lib/workspace-storage';
 import type { FlowEdge, FlowNode, JoinKind, NodeKind, ParseResult } from './lib/lineage-types';
 import type { GraphViewport, WorkspaceAction, WorkspaceLayout, WorkspaceLibrary, WorkspaceSnapshot } from './lib/workspace-storage';
 
@@ -52,7 +55,7 @@ type WorkspaceDraft = Omit<WorkspaceSnapshot, 'savedAt'>;
 
 function sameDraft(left: WorkspaceDraft | null, right: WorkspaceDraft) {
   return Boolean(left && left.sql === right.sql && left.parsedSql === right.parsedSql &&
-    left.dialect === right.dialect && left.layout === right.layout && left.schema === right.schema);
+    left.dialect === right.dialect && left.layout === right.layout && left.schema === right.schema && left.catalogId === right.catalogId);
 }
 
 type CanvasProps = {
@@ -715,11 +718,11 @@ export default function Workspace() {
   const [resizing, setResizing] = useState<'left' | 'right' | null>(null);
   const [jumpRequest, setJumpRequest] = useState<SqlJumpRequest | null>(null);
   const [workspaceLayout, setWorkspaceLayout] = useState<WorkspaceLayout | null>(null);
-  const [schema, setSchema] = useState<RelationSchema>({});
+  const [overrides, setSchema] = useState<RelationSchema>({});
   const [dialect, setDialect] = useState<SqlDialect>(defaultSqlDialect);
   const [workspaceLoaded, setWorkspaceLoaded] = useState(false);
   const [library, setLibrary] = useState<WorkspaceLibrary | null>(null);
-  const [workspaceTool, setWorkspaceTool] = useState<'queries' | 'schema' | null>(null);
+  const [workspaceTool, setWorkspaceTool] = useState<'queries' | 'schema' | 'catalog' | null>(null);
   const [savedDraft, setSavedDraft] = useState<WorkspaceSnapshot | null>(null);
   const [failedDraft, setFailedDraft] = useState<WorkspaceDraft | null>(null);
   const saveAttempt = useRef(0);
@@ -729,8 +732,11 @@ export default function Workspace() {
   const lastWorkspaceStamp = useRef(0);
   const activeId = library?.activeId;
   const activeName = library?.queries.find((query) => query.id === activeId)?.name;
-  const draft = useMemo<WorkspaceDraft>(() => ({ version: 2, sql, parsedSql, dialect, layout: workspaceLayout, schema }),
-    [sql, parsedSql, dialect, workspaceLayout, schema]);
+  const [catalogId, setCatalogId] = useState<string>();
+  const catalog = library?.catalogs?.find(c => c.id === catalogId);
+  const schema = useMemo(() => effectiveSchema(overrides, catalogSchema(catalog)), [overrides, catalog]);
+  const draft = useMemo<WorkspaceDraft>(() => ({ version: 2, sql, parsedSql, dialect, layout: workspaceLayout, schema: overrides, catalogId }),
+    [sql, parsedSql, dialect, workspaceLayout, overrides, catalogId]);
   const needsSave = Boolean(activeId) && !sameDraft(savedDraft, draft);
   const saveFailed = needsSave && sameDraft(failedDraft, draft);
   const saveLabel = !workspaceLoaded ? 'Loading queries…' : !activeId ? 'Local storage unavailable' : saveFailed ? 'Autosave failed' : needsSave ? 'Saving…' : 'Saved locally';
@@ -808,6 +814,7 @@ export default function Workspace() {
     setParsedSql(snapshot.parsedSql);
     setDialect(snapshot.dialect);
     setSchema(snapshot.schema);
+    setCatalogId(snapshot.catalogId);
     setWorkspaceLayout(snapshot.layout);
     setValidationErrors([]);
     setViewportRequest(null);
@@ -942,7 +949,7 @@ export default function Workspace() {
     if (!activeId || switchingQuery.current) throw new Error('Query unavailable.');
     switchingQuery.current = true;
     try {
-      const { restored } = await queryHistory(activeId, { action, revision, draft: stampDraft(), expected: persistedStamp.current });
+      const { restored } = await queryHistory(activeId, { action, revision, catalogRevision: catalog?.revisions.length, draft: { ...stampDraft(), schema }, expected: persistedStamp.current });
       if (!restored) throw new Error('Restore failed.');
       restoreDraft(restored);
       markDraftSaved(restored);
@@ -1016,6 +1023,14 @@ export default function Workspace() {
       const text = await file.text();
       if (uploadRequest.current !== request) return;
       if (file.name.toLowerCase().endsWith('.json')) {
+        const bundle = parseCatalogBackup(text);
+        if (bundle) {
+          if (!activeId) throw new Error('Storage unavailable.');
+          await changeQuery(bundle);
+          setNotice('Imported catalog and ' + bundle.queries.length + ' linked queries');
+          setTimeout(() => setNotice(''), 2600);
+          return;
+        }
         const backup = parseHistoryBackup(text);
         if (backup && !activeId) {
           setNotice('Local storage unavailable. Enable browser storage to import history.');
@@ -1149,7 +1164,7 @@ export default function Workspace() {
         onClearTrace={clearTrace}
         onLayoutChange={updateWorkspaceLayout}
         onExportWorkspace={() => {
-          downloadWorkspaceBackup({ ...draft, savedAt: Date.now() });
+          downloadWorkspaceBackup({ ...draft, catalog, savedAt: Date.now() });
           setNotice('Workspace backup downloaded');
           setTimeout(() => setNotice(''), 2400);
         }}
@@ -1216,12 +1231,23 @@ export default function Workspace() {
         ) : null}
       </aside>}
     </main>
-    {versionPanel && activeId && <VersionHistory queryId={activeId} save={versionPanel === 'save'} draft={{ ...draft, savedAt: savedDraft?.savedAt ?? 0 }}
+    {versionPanel && activeId && <VersionHistory queryId={activeId} save={versionPanel === 'save'} catalog={catalog} localSchema={overrides} draft={{ ...draft, schema, savedAt: savedDraft?.savedAt ?? 0 }}
       onClose={() => setVersionPanel(null)} onRestore={restoreVersion}
       onCompare={(selection) => { setPair(selection); setVersionPanel(null); setShowComparison(true); }} />}
     {showComparison && <SqlComparison pair={pair} currentSql={sql} schema={schema} dialect={dialect} onClose={() => { setShowComparison(false); setPair(undefined); }} />}
     {workspaceTool === 'queries' && library && <QueryDialog library={library} onAction={changeQuery} onClose={() => setWorkspaceTool(null)} />}
-    {workspaceTool === 'schema' && <SchemaDialog schema={schema} onSave={(next) => { setSchema(next); setSelectedColumn(null); setWorkspaceTool(null); }} onClose={() => setWorkspaceTool(null)} />}
+    {workspaceTool === 'catalog' && activeId && library && <CatalogDialog library={library}
+      draft={{ ...draft, savedAt: savedDraft?.savedAt ?? 0 }}
+      onAction={changeQuery} onClose={() => setWorkspaceTool(null)}
+      onJump={async (id: string, reviewed: string, range?: SqlRange) => {
+        if (id !== activeId) await changeQuery({ type: 'open', id, reviewed });
+        setWorkspaceTool(null);
+        setShowEditor(true);
+        if (window.matchMedia('(max-width: 860px)').matches) setShowInspector(false);
+        if (range) setJumpRequest({ range, focusEditor: true });
+      }} />}
+    {workspaceTool === 'schema' && <SchemaDialog schema={overrides} catalogName={catalog?.name} onCatalog={activeId ? () => setWorkspaceTool('catalog') : undefined}
+      onSave={(next) => { setSchema(next); setSelectedColumn(null); setWorkspaceTool(null); }} onClose={() => setWorkspaceTool(null)} />}
     <div role="status" aria-atomic="true">
       {notice && <div className="toast">{notice}</div>}
     </div>
