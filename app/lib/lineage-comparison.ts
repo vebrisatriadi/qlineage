@@ -127,6 +127,9 @@ function relationshipsOf(result: ParseResult, scopes: ComparisonScopes): Compare
     if (impact && edge.kind === 'left') {
       impact.reason = 'The ON condition controls matches and repetitions. LEFT JOIN keeps unmatched left rows with NULLs on the right. A WHERE filter can remove those rows.';
     }
+    if (impact && result.projections.get(edge.to)?.columns.some(column => column.aggregates?.includes('sum'))) {
+      impact.reason += ' Multiple matches can repeat a value in SUM() even when the formula stays the same.';
+    }
     return {
       key: JSON.stringify([from ? nodeKey(from) : edge.from, to ? nodeKey(to) : edge.to]),
       label: (from?.label ?? edge.from) + ' → ' + (to?.label ?? edge.to),

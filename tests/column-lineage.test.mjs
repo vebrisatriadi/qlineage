@@ -263,3 +263,22 @@ test('validates the local schema JSON format', () => {
     assert.equal(parseRelationSchema(invalid), null);
   }
 });
+
+test('distinguishes row counts from nullable values and distinct keys across a left join', () => {
+  const graph = parseSql(`WITH totals AS (
+    SELECT COUNT(*) AS n, COUNT(c.id) AS matched, COUNT(DISTINCT c.id) AS unique_ids,
+           COUNT(*) FILTER (WHERE c.active) AS active_count
+    FROM orders o LEFT JOIN customers c ON o.customer_id = c.id
+  ) SELECT n, matched, unique_ids, active_count FROM totals`);
+  const output = graph.nodes.find(node => node.kind === 'output');
+  const traces = output.fields.map((_, i) => traceColumn(graph, output.id, i, true));
+  assert.deepEqual(traces.map(t => t.aggregates), [['rows'], ['nonNull'], ['distinct'], ['rows']]);
+  assert.deepEqual(traces.map(t => t.sources.map(s => s.column)), [[], ['id'], ['id'], []]);
+  for (const trace of traces) {
+    assert.deepEqual(trace.unresolved, []);
+    assert.deepEqual(trace.controls.filter(c => c.role === 'JOIN').map(c => c.column), ['customer_id','id']);
+  }
+  assert.ok(traces[3].controls.some(c => c.role === 'FILTER' && c.column === 'active'));
+  const star = parseSql('SELECT * FROM orders');
+  assert.ok(traceColumn(star, output.id, 0).unresolved.length);
+});

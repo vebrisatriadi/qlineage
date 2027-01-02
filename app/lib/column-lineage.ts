@@ -1,5 +1,5 @@
 import { traceDependencies } from './graph.ts';
-import type { ParseResult, ProjectionScope } from './lineage-types';
+import type { AggregateKind, ParseResult, ProjectionScope } from './lineage-types';
 import { matchingSourceColumns } from './relation-schema.ts';
 import { identifierName, qualifiedMatch, sameIdentifier } from './sql-syntax.ts';
 
@@ -14,6 +14,7 @@ type ColumnTrace = {
 type ColumnIssue = { context: string; reason: string };
 
 export type ColumnLineage = ColumnTrace & {
+  aggregates: AggregateKind[];
   expression: string;
   controls: { role: string; relation: string; column: string }[];
   controlIssues: ColumnIssue[];
@@ -281,6 +282,7 @@ export function traceColumn(result: ParseResult, nodeId: string, columnIndex: nu
   const columnsByNode = new Map<string, Set<string>>();
   const edgeIds = new Set<string>();
   const sources = new Map<string, ColumnLineage['sources'][number]>();
+  const aggregates = new Set<AggregateKind>();
   const unresolved = new Map<string, ColumnIssue>();
   const dependencies: ColumnLineage['dependencies'] = [];
   const sourceDependencies: ColumnLineage['sourceDependencies'] = [];
@@ -292,6 +294,7 @@ export function traceColumn(result: ParseResult, nodeId: string, columnIndex: nu
   function visit(location: ProjectionLocation, role?: string) {
     const { nodeId, index } = location;
     const column = result.projections.get(nodeId)!.columns[index];
+    if (!role) for (const kind of column.aggregates ?? []) aggregates.add(kind);
     const key = JSON.stringify([projectionKey(location), role]);
     const relation = nodes.get(nodeId)?.label ?? nodeId;
     if (visiting.has(key)) {
@@ -335,7 +338,7 @@ export function traceColumn(result: ParseResult, nodeId: string, columnIndex: nu
   }
 
   visit({ nodeId, index: columnIndex });
-  return { controls: [...controls.values()], controlIssues: [...controlIssues.values()], name: root.name, expression: root.expression, columnsByNode, edgeIds, sources: [...sources.values()], unresolved: [...unresolved.values()], dependencies, sourceDependencies };
+  return { aggregates: [...aggregates], controls: [...controls.values()], controlIssues: [...controlIssues.values()], name: root.name, expression: root.expression, columnsByNode, edgeIds, sources: [...sources.values()], unresolved: [...unresolved.values()], dependencies, sourceDependencies };
 }
 
 type Consumer = { to: ProjectionLocation; edgeId: string; role?: string };

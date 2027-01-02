@@ -344,3 +344,21 @@ test('tracks positional UNION ALL changes and reports missing wildcard schemas o
   const qualified = 'SELECT s.* FROM sales s JOIN credits c ON s.id=c.id';
   assert.deepEqual(compareSqlVersions(qualified, qualified, { sales: ['id'] }).missingSchemas, []);
 });
+
+test('explains join repetition for SUM and separates row impact from changed formulas', () => {
+  const sql = 'SELECT SUM(o.amount) AS revenue, COUNT(*) AS n, COUNT(p.id) AS matched FROM orders o LEFT JOIN payments p ON o.id=p.order_id';
+  const result = compare(sql, sql + ' AND p.settled');
+  assert.match(result.relationships[0].impact.reason, /repeat.*SUM/);
+  assert.deepEqual(result.potentialOutputs.map(c => c.label), ['revenue', 'n', 'matched']);
+  assert.deepEqual(result.affectedOutputs, []);
+  assert.deepEqual(result.outputColumns, []);
+  assert.doesNotMatch(compare(sql.replace('SUM(o.amount)', 'SUM(DISTINCT o.amount)'),
+    sql.replace('SUM(o.amount)', 'SUM(DISTINCT o.amount)') + ' AND p.settled').relationships[0].impact.reason, /repeat.*SUM/);
+});
+
+test('changing a distinct key in a CTE affects the unique count independently of COUNT(*)', () => {
+  const sql = 'WITH base AS (SELECT customer_id AS k FROM orders) SELECT COUNT(DISTINCT k) AS customers, COUNT(*) AS n FROM base';
+  const result = compare(sql, sql.replace('customer_id', 'billing_id'));
+  assert.deepEqual(result.affectedOutputs.map(c => c.label), ['customers']);
+  assert.deepEqual(result.potentialOutputs, []);
+});
