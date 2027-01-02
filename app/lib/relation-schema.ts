@@ -1,3 +1,4 @@
+import { setColumns } from './query-scopes.ts';
 import type { ColumnProjection, ParseResult, ProjectionScope } from './lineage-types';
 import { identifierName, identifierParts, qualifiedMatch, sameIdentifier } from './sql-syntax.ts';
 
@@ -54,14 +55,16 @@ export function applyRelationSchema(result: ParseResult, schema: RelationSchema)
     if (!scope || visiting.has(id)) return undefined;
     visiting.add(id);
 
-    const columns = scope.columns.flatMap((column) => {
+    const branches = scope.set?.ids.map(branch => expand(branch)?.columns ?? []);
+    const initial = scope.set && branches ? setColumns(branches, scope.set.ids, scope.set.operators, scope.columnAliases) : scope.columns;
+    const columns = initial.flatMap((column) => {
       const wildcard = column.wildcard;
       if (!wildcard) return [column];
       if (!wildcard.length && scope.incomplete) return [{ ...column, issue: 'The wildcard includes a relation that could not be mapped.' }];
-      if (!wildcard.length && scope.mergesJoinColumns) return [{ ...column, issue: 'This join can merge shared columns. Use a qualified wildcard or explicit column list.' }];
+      if (!wildcard.length && scope.mergesJoinColumns && (!scope.using?.length || scope.relations.length !== 2)) return [{ ...column, issue: 'This join can merge shared columns. Use a qualified wildcard or explicit column list.' }];
       const relations = wildcard.length
         ? scope.relations.filter(({ qualifiers }) => qualifiers.some((qualifier) => qualifiedMatch(qualifier, wildcard)))
-        : scope.relations;
+        : scope.relations.filter(relation => !relation.outer && !relation.membershipOnly);
       if (!relations.length || (wildcard.length && relations.length !== 1)) return [column];
 
       const fields: ColumnProjection[] = [];
@@ -76,7 +79,29 @@ export function applyRelationSchema(result: ParseResult, schema: RelationSchema)
           fields.push({ name: identifierName(identifier), identifier, expression: parts.join('.'), inputs: [{ parts }] });
         }
       }
-      return fields;
+      if (!wildcard.length && scope.using?.length) {
+        const merged: ColumnProjection[] = [];
+        for (const name of scope.using) {
+          const pair = fields.filter(field => sameIdentifier(field.identifier!, name));
+          if (pair.length !== 2) return [column];
+          merged.push({ ...pair[0], expression: 'USING (' + name + ')', inputs: pair.flatMap(item => item.inputs) });
+        }
+        const rest = fields.filter(field => !scope.using!.some(name => sameIdentifier(name, field.identifier!)));
+        fields.splice(0, fields.length, ...merged, ...rest);
+      }
+      const modifiers = [...(column.exclude ?? []), ...(column.renames ?? []).map(([name]) => name),
+        ...(column.replacements ?? []).map(item => item.identifier)];
+      if (modifiers.some(name => !name || fields.filter(field => sameIdentifier(field.identifier!, name)).length !== 1)) {
+        return [{ ...column, issue: 'Wildcard modifier requires a unique matching column.' }];
+      }
+      return fields.flatMap(field => {
+        const id = field.identifier!;
+        if (column.exclude?.some(name => sameIdentifier(id, name))) return [];
+        const replacement = column.replacements?.find(item => sameIdentifier(item.identifier!, id));
+        const alias = column.renames?.find(([name]) => sameIdentifier(name, id))?.[1];
+        const projected = replacement ?? (alias ? { ...field, identifier: alias, name: identifierName(alias) } : field);
+        return [column.controls ? { ...projected, controls: [...(projected.controls ?? []), ...column.controls] } : projected];
+      });
     });
     if (scope.columnAliases?.length && !columns.some(({ name }) => name === '*')) {
       for (const [index, identifier] of scope.columnAliases.entries()) {

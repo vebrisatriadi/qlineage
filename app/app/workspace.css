@@ -681,3 +681,11 @@
 .comparison-reason {margin:0;padding:0 10px 8px;font-size:.8125rem;line-height:1.5;color:var(--muted)}
 .comparison-reason .comparison-path {padding:4px 0 0}
 .comparison-list li > p.comparison-reason {padding:8px 10px 0}
+
+.lineage-warning.lineage-summary {
+  background: var(--panel);
+  border-bottom: 1px solid var(--line);
+  color: var(--muted);
+}
+.lineage-summary summary strong { color: var(--ink); }
+.lineage-warning li button { max-width: 100%; height: auto; white-space: normal; overflow-wrap: anywhere; }

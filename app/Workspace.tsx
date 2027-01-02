@@ -7,7 +7,7 @@ import { SqlComparison } from './components/SqlComparison';
 import { NodeSearch } from './components/NodeSearch';
 import { ColumnInspector } from './components/ColumnInspector';
 import { QueryDialog, SchemaDialog } from './components/WorkspaceTools';
-import { getImpactSourceColumns, traceColumn, traceColumnImpact } from './lib/column-lineage';
+import { getImpactSourceColumns, resolutionSummary, traceColumn, traceColumnImpact } from './lib/column-lineage';
 import { exampleSql } from './lib/example-sql';
 import type { ColumnImpact, ColumnLineage } from './lib/column-lineage';
 import { frameGraph, traceDependencies } from './lib/graph';
@@ -102,7 +102,7 @@ function createLineageSvg(nodes: FlowNode[], edges: FlowEdge[], width: number, h
     const meta = node.columns ? `${node.columns} columns` : node.kind === 'source' ? 'Source relation' : 'Referenced relation';
     const joins = node.joinFields.length ? `⋈ ${node.joinFields.slice(0, 2).join(' · ')}${node.joinFields.length > 2 ? ` +${node.joinFields.length - 2}` : ''}` : '';
     const iconColor = node.isRecursive ? '#cf7b3a' : nodeColor[node.kind];
-    return `<g transform="translate(${node.x} ${node.y})"><rect width="226" height="110" rx="8" fill="#ffffff" stroke="${node.isRecursive ? '#d49250' : '#d7ddd8'}"/><rect x="13" y="12" width="17" height="17" rx="4" fill="${iconColor}"/><text x="21.5" y="24.5" fill="#ffffff" font-family="ui-monospace,monospace" font-size="10" font-weight="700" text-anchor="middle">${node.isRecursive ? '↻' : ''}</text><text x="37" y="24" fill="#87918b" font-family="Arial,sans-serif" font-size="8" font-weight="700" letter-spacing="1">${escapeXml(kindLabel[node.kind])}</text><text x="13" y="51" fill="#18221d" font-family="ui-monospace,monospace" font-size="13" font-weight="700">${escapeXml(label)}</text><text x="13" y="72" fill="#929a95" font-family="Arial,sans-serif" font-size="9">${escapeXml(meta)}</text>${joins ? `<rect x="13" y="82" width="196" height="18" rx="4" fill="#f2f7f3"/><text x="18" y="94" fill="#587263" font-family="ui-monospace,monospace" font-size="7" font-weight="700">${escapeXml(joins)}</text>` : ''}</g>`;
+    return `<g transform="translate(${node.x} ${node.y})"><rect width="226" height="110" rx="8" fill="#ffffff" stroke="${node.isRecursive ? '#d49250' : '#d7ddd8'}"/><rect x="13" y="12" width="17" height="17" rx="4" fill="${iconColor}"/><text x="21.5" y="24.5" fill="#ffffff" font-family="ui-monospace,monospace" font-size="10" font-weight="700" text-anchor="middle">${node.isRecursive ? '↻' : ''}</text><text x="37" y="24" fill="#87918b" font-family="Arial,sans-serif" font-size="8" font-weight="700" letter-spacing="1">${escapeXml((node.writeKind ?? kindLabel[node.kind]))}</text><text x="13" y="51" fill="#18221d" font-family="ui-monospace,monospace" font-size="13" font-weight="700">${escapeXml(label)}</text><text x="13" y="72" fill="#929a95" font-family="Arial,sans-serif" font-size="9">${escapeXml(meta)}</text>${joins ? `<rect x="13" y="82" width="196" height="18" rx="4" fill="#f2f7f3"/><text x="18" y="94" fill="#587263" font-family="ui-monospace,monospace" font-size="7" font-weight="700">${escapeXml(joins)}</text>` : ''}</g>`;
   }).join('');
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}"><defs><pattern id="grid" width="18" height="18" patternUnits="userSpaceOnUse"><circle cx="1" cy="1" r="0.8" fill="#cfd5d0"/></pattern><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M 0 0 L 10 5 L 0 10 z" fill="#899b90"/></marker><marker id="arrow-recursive" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M 0 0 L 10 5 L 0 10 z" fill="#cf7b3a"/></marker></defs><rect width="100%" height="100%" fill="#f7f8f5"/><rect width="100%" height="100%" fill="url(#grid)"/>${edgeSvg}${nodeSvg}<text x="18" y="${height - 18}" fill="#7d8781" font-family="Arial,sans-serif" font-size="10">Exported from QLineage</text></svg>`;
   return svg;
@@ -153,6 +153,8 @@ const Canvas = memo(function Canvas({
   const minimumZoom = useRef(Math.min(normalMinZoom, viewport.zoom));
   const canvasRef = useRef<HTMLDivElement>(null);
   const activeFraming = useRef<ViewportRequest | null>(null);
+  const [showResolution, setShowResolution] = useState(false);
+  const resolution = useMemo(() => showResolution ? resolutionSummary(result) : null, [showResolution, result]);
   const [showLegend, setShowLegend] = useState(false);
   const [showActions, setShowActions] = useState(false);
   const actionsButton = useRef<HTMLButtonElement>(null);
@@ -524,10 +526,21 @@ const Canvas = memo(function Canvas({
     <div role="status">
       {graphIsStale && <p className="graph-status"><strong>Graph out of date.</strong> Choose Visualize to apply your SQL edits.</p>}
     </div>
-    {result.relationIssues.length > 0 && <details className="lineage-warning">
-      <summary><strong>Partial lineage</strong><span>Some SQL dependencies could not be mapped.</span></summary>
-      <ul>{result.relationIssues.map(({ nodeId, reason }) => (
-        <li key={JSON.stringify([nodeId, reason])}><code>{map.get(nodeId)?.label ?? nodeId}</code> {reason}</li>
+    {result.projections.size > 0 && <details className={result.relationIssues.length ? 'lineage-warning' : 'lineage-warning lineage-summary'} onToggle={event => setShowResolution(event.currentTarget.open)}>
+      <summary><strong>{result.relationIssues.length ? 'Partial lineage' : 'Lineage analysis'}</strong>
+        <span>{resolution ? resolution.resolved + ' of ' + resolution.total + ' projections resolved · ' + resolution.partial + ' partial · ' + resolution.unknown + ' unresolved' :
+          result.relationIssues.length ? 'Some SQL dependencies could not be mapped.' : 'Check column resolution'}</span>
+      </summary>
+      <ul>{resolution?.details.map(({ nodeId, column, reason }, index) =>
+        <li key={index}><button type="button" className="history-button" onClick={() => {
+          const node = map.get(nodeId);
+          if (node) onInspect(node, true);
+        }}>{column}</button> {reason}</li>)}
+      {result.relationIssues.map(({ nodeId, reason }, index) => (
+        <li key={'relation-' + index}><button className="history-button" type="button" onClick={() => {
+          const node = map.get(nodeId);
+          if (node) onInspect(node, true);
+        }}>{map.get(nodeId)?.label ?? nodeId}</button> {reason}</li>
       ))}</ul>
     </details>}
     <div className="canvas" ref={canvasRef} onWheel={zoomWithWheel} onMouseDown={startDrag} onMouseMove={moveDrag} onMouseUp={endDrag} onMouseLeave={endDrag} onTouchStart={(event) => { const touch = event.touches[0]; if (touch && !(event.target as HTMLElement).closest('.flow-node,button')) { activeFraming.current = null; drag.current = { x: touch.clientX, y: touch.clientY, ox: viewportRef.current.offset.x, oy: viewportRef.current.offset.y, moved: false }; } }} onTouchMove={(event) => { const touch = event.touches[0]; if (touch && drag.current) { if (!drag.current.moved && Math.hypot(touch.clientX - drag.current.x, touch.clientY - drag.current.y) > 3) drag.current.moved = true; scheduleViewport({ ...viewportRef.current, offset: { x: drag.current.ox + touch.clientX - drag.current.x, y: drag.current.oy + touch.clientY - drag.current.y } }); } }} onTouchEnd={endDrag}>
@@ -628,7 +641,7 @@ const Canvas = memo(function Canvas({
                 }
               }}
             >
-              <span className="node-top"><i aria-hidden="true" className={`node-icon ${node.isRecursive ? 'recursive' : node.kind}`}>{node.isRecursive ? '↻' : node.kind === 'output' ? '✓' : node.kind === 'cte' ? 'C' : node.kind === 'subquery' ? 'S' : '▦'}</i><span>{node.isRecursive ? 'Recursive CTE' : kindLabel[node.kind]}</span></span>
+              <span className="node-top"><i aria-hidden="true" className={`node-icon ${node.isRecursive ? 'recursive' : node.kind}`}>{node.isRecursive ? '↻' : node.kind === 'output' ? '✓' : node.kind === 'cte' ? 'C' : node.kind === 'subquery' ? 'S' : '▦'}</i><span>{node.isRecursive ? 'Recursive CTE' : (node.writeKind ?? kindLabel[node.kind])}</span></span>
               <strong title={node.label}>{node.label}</strong>
               {tracedColumns && (
                 <span className="node-join-fields node-traced-columns" title={tracedColumns}>{tracedColumns}</span>
@@ -729,8 +742,9 @@ export default function Workspace() {
   const selectedRelationIssue = result.relationIssues.find(({ nodeId }) => nodeId === selected);
   const isSource = selectedNode?.kind === 'source' || selectedNode?.kind === 'model';
   const impactSourceColumns = useMemo(() => isSource ? getImpactSourceColumns(result, selected) : [], [isSource, result, selected]);
+  const [includeControls, setIncludeControls] = useState(false);
   const columnLineage = useMemo(() => typeof selectedColumn === 'number' && columnDirection === 'upstream'
-    ? traceColumn(result, selected, selectedColumn) : null, [columnDirection, result, selected, selectedColumn]);
+    ? traceColumn(result, selected, selectedColumn, includeControls) : null, [includeControls, columnDirection, result, selected, selectedColumn]);
   const columnImpact = useMemo(() => selectedColumn !== null && columnDirection === 'downstream'
     ? traceColumnImpact(result, selected, selectedColumn) : null, [columnDirection, result, selected, selectedColumn]);
   const clearTrace = useCallback(() => {
@@ -1093,10 +1107,10 @@ export default function Workspace() {
       {showInspector && <aside className="inspector-panel" aria-label="Node inspector">
         {selectedNode ? (
           <>
-            <div className="inspector-head"><div><span className={`type-chip ${selectedNode.isRecursive ? 'recursive' : selectedNode.kind}`}>{selectedNode.isRecursive ? '↻ RECURSIVE CTE' : kindLabel[selectedNode.kind]}</span><h2 id="inspector-heading" tabIndex={-1}>{breakableIdentifier(selectedNode.label)}</h2></div><div className="inspector-actions"><button className="inspector-jump-button" onClick={() => jumpToSql(selectedNode)} title="Jump to this node in the SQL editor">SQL</button><button className="sidebar-icon-button" onClick={hideInspector} aria-label="Hide inspector" title="Hide inspector"><span aria-hidden="true">⇥</span></button></div></div>
+            <div className="inspector-head"><div><span className={`type-chip ${selectedNode.isRecursive ? 'recursive' : selectedNode.kind}`}>{selectedNode.isRecursive ? '↻ RECURSIVE CTE' : (selectedNode.writeKind ?? kindLabel[selectedNode.kind])}</span><h2 id="inspector-heading" tabIndex={-1}>{breakableIdentifier(selectedNode.label)}</h2></div><div className="inspector-actions"><button className="inspector-jump-button" onClick={() => jumpToSql(selectedNode)} title="Jump to this node in the SQL editor">SQL</button><button className="sidebar-icon-button" onClick={hideInspector} aria-label="Hide inspector" title="Hide inspector"><span aria-hidden="true">⇥</span></button></div></div>
             {selectedRelationIssue && <p className="graph-status inspector-warning"><strong>Partial lineage.</strong> {selectedRelationIssue.reason}</p>}
             <ColumnInspector node={selectedNode} sourceColumns={impactSourceColumns} selectedColumn={selectedColumn}
-              direction={columnDirection} lineage={columnLineage} impact={columnImpact} onSelect={selectColumn}
+              direction={columnDirection} lineage={columnLineage} includeControls={includeControls} onControlsChange={setIncludeControls} impact={columnImpact} onSelect={selectColumn}
               onDirectionChange={setColumnDirection} onViewGraph={viewGraph} />
             <div className="inspect-section">
               <button type="button" className={`history-button impact-button ${relationTrace ? 'active' : ''}`}
@@ -1131,7 +1145,7 @@ export default function Workspace() {
                   <div className="dependency-card" key={node.id}>
                     <button onClick={() => { setMultiSelected(new Set([node.id])); handleSelectNode(node.id); }}>
                       <i className={`mini-icon ${node.kind}`}>↳</i>
-                      <span><strong>{node.label}</strong><small>{kindLabel[node.kind]}</small></span>
+                      <span><strong>{node.label}</strong><small>{(node.writeKind ?? kindLabel[node.kind])}</small></span>
                       <b>›</b>
                     </button>
                     <ColumnPreview fields={node.fields} />

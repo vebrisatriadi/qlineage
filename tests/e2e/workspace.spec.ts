@@ -25,9 +25,9 @@ test('keeps the last graph visible while editing and restores a pending draft af
   await editor.fill(initial);
   await expect(stale).toHaveCount(0);
 
-  await editor.fill(initial + '; ' + revised);
+  await editor.fill(initial + '; SELECT FROM refunds');
   await visualize.click();
-  await expect(page.getByRole('alert')).toContainText('Use one SQL statement');
+  await expect(page.getByRole('alert')).toContainText('Statement 2');
   await expect(stale).toBeVisible();
   await expect(orders).toBeVisible();
 
@@ -248,4 +248,27 @@ test('explains row impact on metrics and clears it when only sort order changes'
   await expect(impact).toBeVisible();
   await expect(dialog.getByText('LIMIT 10', { exact: true })).toBeVisible();
   expect(await dialog.locator('.comparison-dialog').evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+});
+
+test('follows a script through a union and switches to row dependencies', async ({ page }) => {
+  await page.goto('/app');
+  const run = page.getByRole('button', { name: 'Visualize', exact: true });
+  await expect(run).toBeEnabled();
+  await page.getByRole('textbox', { name: 'SQL editor' }).fill(`
+    CREATE TEMP TABLE paid AS SELECT amount FROM orders WHERE active = true;
+    CREATE VIEW revenue AS SELECT amount AS total FROM paid UNION ALL SELECT fee FROM refunds;
+  `);
+  await run.click();
+  const graph = page.getByRole('region', { name: 'SQL lineage graph' });
+  await graph.getByRole('button', { name: /TARGET VIEW · revenue/ }).click();
+  const inspector = page.getByRole('complementary', { name: 'Node inspector' });
+  await inspector.getByRole('button', { name: 'total', exact: true }).click();
+  await expect(inspector.getByText('orders.amount', { exact: true })).toBeVisible();
+  await expect(inspector.getByText('refunds.fee', { exact: true })).toBeVisible();
+  await expect(inspector.getByText('orders.active', { exact: true })).toBeVisible();
+  const all = inspector.getByRole('button', { name: 'All dependencies' });
+  await all.click();
+  await expect(all).toHaveAttribute('aria-pressed', 'true');
+  await graph.getByText('Lineage analysis', { exact: true }).click();
+  await expect(graph.getByText(/projections resolved/)).toBeVisible();
 });

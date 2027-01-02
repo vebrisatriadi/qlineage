@@ -15,13 +15,15 @@ type ColumnIssue = { context: string; reason: string };
 
 export type ColumnLineage = ColumnTrace & {
   expression: string;
+  controls: { role: string; relation: string; column: string }[];
+  controlIssues: ColumnIssue[];
   sources: { relation: string; column: string }[];
   unresolved: ColumnIssue[];
   dependencies: { from: ProjectionLocation; to: ProjectionLocation }[];
   sourceDependencies: { to: ProjectionLocation; nodeId: string; column: string; identifier: string }[];
 };
 
-export type DownstreamColumn = ProjectionLocation & { column: string; relation: string; isOutput: boolean; isDuplicate: boolean };
+export type DownstreamColumn = ProjectionLocation & { column: string; relation: string; isOutput: boolean; isDuplicate: boolean; role?: string };
 
 export type ColumnImpact = ColumnTrace & {
   affected: DownstreamColumn[];
@@ -51,23 +53,59 @@ function createColumnResolver(result: ParseResult) {
   const nodes = new Map(result.nodes.map((node) => [node.id, node]));
   const edges = new Map(result.edges.map((edge) => [JSON.stringify([edge.from, edge.to]), edge.id]));
 
-  function resolve({ nodeId, index }: ProjectionLocation) {
+  function resolve({ nodeId, index }: ProjectionLocation, role?: string) {
     const scope = result.projections.get(nodeId)!;
     const column = scope.columns[index];
     const inputs: ColumnInput[] = [];
     const issues: ColumnIssue[] = [];
-    if (column.issue) issues.push({ context: column.name, reason: column.issue });
+    if (!role && column.issue) issues.push({ context: column.name, reason: column.issue });
 
-    for (const { parts } of column.inputs) {
+    const references = role ? column.controls?.filter(input => input.role === role) ?? [] : column.inputs;
+    for (const reference of references) {
+      const { parts, location } = reference;
+      if (location) {
+        const edgeId = edges.get(JSON.stringify([location.nodeId, nodeId]));
+        if (edgeId && result.projections.get(location.nodeId)?.columns[location.index]) {
+          inputs.push({ ...location, kind: 'projection', edgeId });
+        } else issues.push({ context: column.name, reason: 'Missing branch output.' });
+        continue;
+      }
+      let path = parts;
+      if (parts.length > 1 && !scope.relations.some(relation => relation.qualifiers.some(value => qualifiedMatch(value, parts.slice(0, -1))))) {
+        const named = scope.relations.some(relation => relation.qualifiers.some(value => qualifiedMatch(value, parts.slice(0, 1))));
+        if (named && parts.length > 2) path = parts.slice(0, 2);
+        else if (!named && scope.relations.length === 1 && result.sourceColumns?.get(scope.relations[0].nodeId)?.includes(parts[0])) path = parts.slice(0, 1);
+      }
       const context = parts.join('.');
-      const identifier = parts.at(-1)!;
-      const qualifier = parts.slice(0, -1);
+      const identifier = path.at(-1)!;
+      const qualifier = path.slice(0, -1);
       if (!qualifier.length && scope.incomplete) {
         issues.push({ context, reason: 'The query has a relation that the column tracer could not identify.' });
         continue;
       }
+      if (!qualifier.length && scope.using?.some(name => sameIdentifier(name, identifier)) && scope.relations.length === 2) {
+        for (const relation of scope.relations) {
+          const qualified = relation.qualifiers[0];
+          const key = JSON.stringify([relation.nodeId, nodeId]);
+          const edgeId = edges.get(key);
+          if (!edgeId || !qualified) continue;
+          const upstream = result.projections.get(relation.nodeId);
+          if (upstream) {
+            const indexes = matchingColumns(upstream, identifier);
+            if (indexes.length === 1) inputs.push({ kind: 'projection', nodeId: relation.nodeId, index: indexes[0], edgeId });
+            else issues.push({ context, reason: 'Ambiguous or missing USING column.' });
+          } else {
+            const schema = result.sourceColumns?.get(relation.nodeId);
+            const matches = schema ? matchingSourceColumns(schema, identifier) : [identifierName(identifier)];
+            if (matches.length === 1) inputs.push({ kind: 'source', nodeId: relation.nodeId, name: matches[0], key: schema ? matches[0] : matches[0].toLowerCase(), identifier, edgeId });
+            else issues.push({ context, reason: 'Missing USING column in the supplied schema.' });
+          }
+        }
+        continue;
+      }
       const candidates = scope.relations.filter((relation) => {
         if (qualifier.length) return relation.qualifiers.some((value) => qualifiedMatch(value, qualifier));
+        if (relation.outer || (relation.membershipOnly && !role)) return false;
         const projection = result.projections.get(relation.nodeId);
         if (projection) return projection.columns.some((field) => field.name === '*' ||
           (field.identifier && sameIdentifier(field.identifier, identifier)));
@@ -117,11 +155,21 @@ function createColumnResolver(result: ParseResult) {
   return { nodes, resolve };
 }
 
-export function traceColumn(result: ParseResult, nodeId: string, columnIndex: number): ColumnLineage | null {
+const resolvers = new WeakMap<ParseResult, ReturnType<typeof createColumnResolver>>();
+function getColumnResolver(result: ParseResult) {
+  let resolver = resolvers.get(result);
+  if (!resolver) {
+    resolver = createColumnResolver(result);
+    resolvers.set(result, resolver);
+  }
+  return resolver;
+}
+
+export function traceColumn(result: ParseResult, nodeId: string, columnIndex: number, includeControls = false): ColumnLineage | null {
   const root = result.projections.get(nodeId)?.columns[columnIndex];
   if (!root) return null;
 
-  const { nodes, resolve } = createColumnResolver(result);
+  const { nodes, resolve } = getColumnResolver(result);
   const columnsByNode = new Map<string, Set<string>>();
   const edgeIds = new Set<string>();
   const sources = new Map<string, ColumnLineage['sources'][number]>();
@@ -131,10 +179,12 @@ export function traceColumn(result: ParseResult, nodeId: string, columnIndex: nu
   const visiting = new Set<string>();
   const visited = new Set<string>();
 
-  function visit(location: ProjectionLocation) {
+  const controls = new Map<string, ColumnLineage['controls'][number]>();
+  const controlIssues = new Map<string, ColumnIssue>();
+  function visit(location: ProjectionLocation, role?: string) {
     const { nodeId, index } = location;
     const column = result.projections.get(nodeId)!.columns[index];
-    const key = projectionKey(location);
+    const key = JSON.stringify([projectionKey(location), role]);
     const relation = nodes.get(nodeId)?.label ?? nodeId;
     if (visiting.has(key)) {
       const context = relation + '.' + column.name;
@@ -144,23 +194,32 @@ export function traceColumn(result: ParseResult, nodeId: string, columnIndex: nu
     }
     if (visited.has(key)) return;
     visiting.add(key);
-    addColumn(columnsByNode, nodeId, column.name);
-    const { inputs, issues } = resolve(location);
-    for (const { context, reason } of issues) {
-      const label = relation + '.' + context;
-      unresolved.set(JSON.stringify([label, reason]), { context: label, reason });
-    }
-
-    for (const input of inputs) {
-      edgeIds.add(input.edgeId);
-      if (input.kind === 'source') {
-        addColumn(columnsByNode, input.nodeId, input.name);
-        sources.set(JSON.stringify([input.nodeId, input.name]), { relation: nodes.get(input.nodeId)!.label, column: input.name });
-        sourceDependencies.push({ to: location, nodeId: input.nodeId, column: input.name, identifier: input.identifier });
-      } else {
-        const from = { nodeId: input.nodeId, index: input.index };
-        dependencies.push({ from, to: location });
-        visit(from);
+    if (!role || includeControls) addColumn(columnsByNode, nodeId, column.name);
+    const roles = new Set([undefined, ...(column.controls ?? []).map(control => control.role)]);
+    for (const localRole of roles) {
+      const dependencyRole = localRole ?? role;
+      const { inputs, issues } = resolve(location, localRole);
+      for (const { context, reason } of issues) {
+        const label = (dependencyRole ? dependencyRole + ' · ' : '') + relation + '.' + context;
+        const diagnostics = dependencyRole ? controlIssues : unresolved;
+        diagnostics.set(JSON.stringify([label, reason]), { context: label, reason });
+      }
+      for (const input of inputs) {
+        if (!dependencyRole || includeControls) edgeIds.add(input.edgeId);
+        if (input.kind === 'source') {
+          if (!dependencyRole || includeControls) addColumn(columnsByNode, input.nodeId, input.name);
+          const source = { relation: nodes.get(input.nodeId)!.label, column: input.name };
+          if (dependencyRole) {
+            controls.set(JSON.stringify([dependencyRole, input.nodeId, input.name]), { role: dependencyRole, ...source });
+          } else {
+            sources.set(JSON.stringify([input.nodeId, input.name]), source);
+            sourceDependencies.push({ to: location, nodeId: input.nodeId, column: input.name, identifier: input.identifier });
+          }
+        } else {
+          const from = { nodeId: input.nodeId, index: input.index };
+          if (!dependencyRole) dependencies.push({ from, to: location });
+          visit(from, dependencyRole);
+        }
       }
     }
     visiting.delete(key);
@@ -168,14 +227,14 @@ export function traceColumn(result: ParseResult, nodeId: string, columnIndex: nu
   }
 
   visit({ nodeId, index: columnIndex });
-  return { name: root.name, expression: root.expression, columnsByNode, edgeIds, sources: [...sources.values()], unresolved: [...unresolved.values()], dependencies, sourceDependencies };
+  return { controls: [...controls.values()], controlIssues: [...controlIssues.values()], name: root.name, expression: root.expression, columnsByNode, edgeIds, sources: [...sources.values()], unresolved: [...unresolved.values()], dependencies, sourceDependencies };
 }
 
-type Consumer = { to: ProjectionLocation; edgeId: string };
+type Consumer = { to: ProjectionLocation; edgeId: string; role?: string };
 type ImpactSource = SourceColumn & { consumers: Consumer[] };
 
 function buildImpactIndex(result: ParseResult) {
-  const { nodes, resolve } = createColumnResolver(result);
+  const { nodes, resolve } = getColumnResolver(result);
   const projected = new Map<string, Consumer[]>();
   const sources = new Map<string, Map<string, ImpactSource>>();
   const unresolvedNodes = new Set(result.relationIssues.map(({ nodeId }) => nodeId));
@@ -186,19 +245,22 @@ function buildImpactIndex(result: ParseResult) {
   for (const [nodeId, scope] of result.projections) {
     scope.columns.forEach((_, index) => {
       const to = { nodeId, index };
-      const { inputs, issues } = resolve(to);
-      if (issues.length) unresolvedNodes.add(nodeId);
-      for (const input of inputs) {
-        const consumer = { to, edgeId: input.edgeId };
-        if (input.kind === 'projection') {
-          const key = projectionKey(input);
-          if (!projected.has(key)) projected.set(key, []);
-          projected.get(key)!.push(consumer);
-        } else {
-          if (!sources.has(input.nodeId)) sources.set(input.nodeId, new Map());
-          const columns = sources.get(input.nodeId)!;
-          if (!columns.has(input.key)) columns.set(input.key, { key: input.key, name: input.name, consumers: [] });
-          columns.get(input.key)!.consumers.push(consumer);
+      const roles = new Set([undefined, ...(scope.columns[index].controls ?? []).map(input => input.role)]);
+      for (const role of roles) {
+        const { inputs, issues } = resolve(to, role);
+        if (issues.length) unresolvedNodes.add(nodeId);
+        for (const input of inputs) {
+          const consumer = { to, edgeId: input.edgeId, role };
+          if (input.kind === 'projection') {
+            const key = projectionKey(input);
+            if (!projected.has(key)) projected.set(key, []);
+            projected.get(key)!.push(consumer);
+          } else {
+            if (!sources.has(input.nodeId)) sources.set(input.nodeId, new Map());
+            const columns = sources.get(input.nodeId)!;
+            if (!columns.has(input.key)) columns.set(input.key, { key: input.key, name: input.name, consumers: [] });
+            columns.get(input.key)!.consumers.push(consumer);
+          }
         }
       }
     });
@@ -237,7 +299,7 @@ export function traceColumnImpact(result: ParseResult, nodeId: string, column: n
   const affected: DownstreamColumn[] = [];
   const visited = new Set(rootKey ? [rootKey] : []);
   const queue = [...(rootKey ? projected.get(rootKey) ?? [] : source?.consumers ?? [])];
-  for (const { to, edgeId } of queue) {
+  for (const { to, edgeId, role } of queue) {
     edgeIds.add(edgeId);
     const key = projectionKey(to);
     if (visited.has(key)) continue;
@@ -246,11 +308,37 @@ export function traceColumnImpact(result: ParseResult, nodeId: string, column: n
     const column = result.projections.get(to.nodeId)!.columns[to.index].name;
     addColumn(columnsByNode, to.nodeId, column);
     const isDuplicate = node.fields.some(({ name }, index) => index !== to.index && name === column);
-    affected.push({ ...to, column, relation: node.label, isOutput: node.kind === 'output', isDuplicate });
-    for (const consumer of projected.get(key) ?? []) queue.push(consumer);
+    affected.push({ ...to, column, relation: node.label, isOutput: node.kind === 'output', isDuplicate, ...(role && { role }) });
+    for (const consumer of projected.get(key) ?? []) queue.push(role ? { ...consumer, role } : consumer);
   }
 
   const hasUnresolved = unresolvedNodes.size > 0 &&
     [...traceDependencies(result.edges, nodeId, 'downstream')].some((id) => unresolvedNodes.has(id));
   return { name, columnsByNode, edgeIds, affected, hasUnresolved };
+}
+
+// Count each projection once, even when it has several missing dependencies.
+export function resolutionSummary(result: ParseResult) {
+  const nodes = new Map(result.nodes.map(node => [node.id, node]));
+  const incomplete = new Set(result.relationIssues.map(issue => issue.nodeId));
+  const details: { nodeId: string; column: string; reason: string }[] = [];
+  let total = 0;
+  let resolved = 0;
+  let partial = 0;
+  let unknown = 0;
+  for (const [nodeId, scope] of result.projections) {
+    if (nodeId.startsWith('__branch_')) continue;
+    scope.columns.forEach((field, index) => {
+      total++;
+      const trace = traceColumn(result, nodeId, index)!;
+      const issues = [...trace.unresolved, ...trace.controlIssues];
+      if (!issues.length && !incomplete.has(nodeId)) resolved++;
+      else if (trace.sources.length || trace.controls.length) partial++;
+      else unknown++;
+      for (const issue of issues.slice(0, 3)) {
+        details.push({ nodeId, column: (nodes.get(nodeId)?.label ?? nodeId) + '.' + field.name, reason: issue.context + ' · ' + issue.reason });
+      }
+    });
+  }
+  return { total, resolved, partial, unknown, details };
 }

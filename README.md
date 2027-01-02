@@ -85,7 +85,10 @@ To see downstream impact, select a table or dbt model on the graph and choose a 
 
 Open **Schema** to paste or import JSON for the current query. Use the source labels shown on the graph and list columns in source order. For example, `{"sales.orders":["id","user_id","amount"],"users":["id","email"]}` lets QLineage expand simple `SELECT *` projections and resolve unqualified columns when only one known relation contains them. Wildcard modifiers, merged join columns, and inputs with insufficient schema can remain unresolved.
 
-Each visualization or side of a comparison accepts one SQL statement. Generated SQL, macros with runtime branches, stored procedures, temporary objects, schema-derived wildcard columns, and vendor-specific syntax can require confirmation in the warehouse, dbt manifest, catalog, or test suite.
+Use semicolons to separate SELECT statements, CREATE TABLE or VIEW AS SELECT, and INSERT SELECT. Later statements can read earlier targets, including temporary tables. Each statement has its own CTE scope. The last statement supplies the final columns. UPDATE FROM, MERGE INTO and DELETE USING provide partial mappings for simple writes. Review predicates, write branches and previous table state against the original SQL.
+
+Column tracing maps UNION branches by position or BY NAME. INTERSECT and EXCEPT expose membership dependencies. Import schema for wildcard edits and two-way JOIN USING expansion. Click a field to inspect window keys and row dependencies, then select **All dependencies** to highlight them on the graph. Expand **Lineage analysis** to check column resolution. Recursive cycles, dynamic SQL, unsupported functions and missing schema can leave references unresolved.
+
 
 **SQL dialect** offers Generic SQL, BigQuery, ClickHouse, Databricks, PostgreSQL, Redshift, and Snowflake. The choice controls editor highlighting and completions, plus lineage rules for supported date functions and quoted values. Examples include Redshift `DATEADD`, Databricks `TIMESTAMPDIFF`, and ClickHouse `toStartOfInterval(event_at, INTERVAL 15 MINUTE)`. It applies to the current graph and both queries in **Compare**, and is saved with the query and its JSON backup. Existing queries start in Generic SQL. Structural validation still runs locally and checks common SQL patterns.
 
@@ -124,6 +127,7 @@ The parser and visualizer run on the client. Each saved query has a name, draft 
 | [`app/app/page.tsx`](app/app/page.tsx) | SQL workspace entry page. |
 | [`app/Workspace.tsx`](app/Workspace.tsx) | Workspace state, graph canvas, inspector, and export flow. |
 | [`app/guide/`](app/guide/) | Public SQL lineage guides, worked examples, and troubleshooting. |
+| [`app/lib/query-scopes.ts`](app/lib/query-scopes.ts) | Script boundaries, target statements and set operation column alignment. |
 | [`app/lib/sql-parser.ts`](app/lib/sql-parser.ts) | Client-side SQL validation and lineage parsing. |
 | [`app/components/SqlEditor.tsx`](app/components/SqlEditor.tsx) | CodeMirror editor, syntax highlighting, folding, import, validation, and SQL jump-to behavior. |
 | [`app/components/SqlComparison.tsx`](app/components/SqlComparison.tsx) | Client-side baseline-versus-revision comparison modal. |
