@@ -5,7 +5,7 @@ export type ColumnInfo = {
   name: string;
 };
 
-export type ProjectionInput = { parts: string[]; location?: { nodeId: string; index: number } };
+export type ProjectionInput = { parts: string[]; ordinal?: number; usingEnd?: number; location?: { nodeId: string; index: number } };
 
 export type ColumnProjection = {
   name: string;
@@ -22,7 +22,7 @@ export type ColumnProjection = {
 
 export type ProjectionScope = {
   columns: ColumnProjection[];
-  relations: { nodeId: string; qualifiers: string[]; outer?: boolean; membershipOnly?: boolean }[];
+  relations: { nodeId: string; qualifiers: string[]; usingKeys?: string[]; outer?: boolean; membershipOnly?: boolean }[];
   incomplete: boolean;
   mergesJoinColumns?: boolean;
   using?: string[];

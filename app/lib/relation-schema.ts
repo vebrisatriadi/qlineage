@@ -61,7 +61,7 @@ export function applyRelationSchema(result: ParseResult, schema: RelationSchema)
       const wildcard = column.wildcard;
       if (!wildcard) return [column];
       if (!wildcard.length && scope.incomplete) return [{ ...column, issue: 'The wildcard includes a relation that could not be mapped.' }];
-      if (!wildcard.length && scope.mergesJoinColumns && (!scope.using?.length || scope.relations.length !== 2)) return [{ ...column, issue: 'This join can merge shared columns. Use a qualified wildcard or explicit column list.' }];
+      if (!wildcard.length && scope.mergesJoinColumns) return [{ ...column, issue: 'This join can merge shared columns. Use a qualified wildcard or explicit column list.' }];
       const relations = wildcard.length
         ? scope.relations.filter(({ qualifiers }) => qualifiers.some((qualifier) => qualifiedMatch(qualifier, wildcard)))
         : scope.relations.filter(relation => !relation.outer && !relation.membershipOnly);
@@ -69,6 +69,7 @@ export function applyRelationSchema(result: ParseResult, schema: RelationSchema)
 
       const fields: ColumnProjection[] = [];
       for (const relation of relations) {
+        const boundary = fields.length;
         const known = sourceColumns.get(relation.nodeId);
         const identifiers = known ? schemaIdentifiers(known) : expand(relation.nodeId)?.columns.map((field) => field.identifier);
         if (!identifiers?.length) return [column];
@@ -78,16 +79,23 @@ export function applyRelationSchema(result: ParseResult, schema: RelationSchema)
           const parts = [...qualifier, identifier];
           fields.push({ name: identifierName(identifier), identifier, expression: parts.join('.'), inputs: [{ parts }] });
         }
-      }
-      if (!wildcard.length && scope.using?.length) {
-        const merged: ColumnProjection[] = [];
-        for (const name of scope.using) {
-          const pair = fields.filter(field => sameIdentifier(field.identifier!, name));
-          if (pair.length !== 2) return [column];
-          merged.push({ ...pair[0], expression: 'USING (' + name + ')', inputs: pair.flatMap(item => item.inputs) });
+        if (wildcard.length || !relation.usingKeys?.length) continue;
+
+        // Expand each binary join in order. A previously merged field is
+        // a single left input for the next JOIN ... USING.
+        const keys: ColumnProjection[] = [];
+        const used = new Set<ColumnProjection>();
+        for (const name of relation.usingKeys) {
+          const left = fields.slice(0, boundary).filter(field => sameIdentifier(field.identifier!, name));
+          const right = fields.slice(boundary).filter(field => sameIdentifier(field.identifier!, name));
+          if (left.length !== 1 || right.length !== 1 || used.has(left[0])) {
+            return [{ ...column, issue: 'Each side of USING must supply one matching column.' }];
+          }
+          used.add(left[0]);
+          used.add(right[0]);
+          keys.push({ ...left[0], expression: 'USING (' + name + ')', inputs: [...left[0].inputs, ...right[0].inputs] });
         }
-        const rest = fields.filter(field => !scope.using!.some(name => sameIdentifier(name, field.identifier!)));
-        fields.splice(0, fields.length, ...merged, ...rest);
+        fields.splice(0, fields.length, ...keys, ...fields.filter(field => !used.has(field)));
       }
       const modifiers = [...(column.exclude ?? []), ...(column.renames ?? []).map(([name]) => name),
         ...(column.replacements ?? []).map(item => item.identifier)];

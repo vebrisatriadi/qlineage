@@ -199,6 +199,15 @@ function splitSetQuery(sql: string) {
   return { parts: parts.length ? parts : [statement], operators };
 }
 
+// DISTINCT ON contains selection keys before the first projected value.
+// Skip the entire key list, including nested functions and quoted commas.
+function projectionList(sql: string) {
+  const list = topLevelSelectList(sql);
+  if (!/^\s*distinct\s+on\s*\(/i.test(list)) return list;
+  const tokens = [...topLevelTokens(list)];
+  return list.slice(tokens[3]?.end ?? list.length);
+}
+
 function splitSelectExpressions(selectList: string) {
   const expressions: string[] = [];
   const syntax = maskSqlQuotes(selectList);
@@ -210,28 +219,6 @@ function splitSelectExpressions(selectList: string) {
     if (char === ',' && depth === 0) { expressions.push(selectList.slice(start, i).trim()); start = i + 1; }
   }
   return expressions.filter(Boolean);
-}
-
-function unqualifiedProjectionColumns(selectList: string, dialect: SqlDialect) {
-  const keywords = new Set(['all', 'as', 'asc', 'case', 'current_date', 'current_timestamp', 'date', 'decimal', 'desc', 'distinct', 'else', 'end', 'false', 'float', 'following', 'int', 'integer', 'interval', 'null', 'numeric', 'over', 'partition', 'preceding', 'rows', 'string', 'struct', 'then', 'timestamp', 'true', 'unbounded', 'when']);
-  const names = new Set<string>();
-  splitSelectExpressions(selectList).forEach((expression) => {
-    if (/^(?:(?:distinct|all)\s+)?\*(?:\s+(?:exclude|except|replace|rename|ilike)\b|\s*$)/i.test(expression)) { names.add('*'); return; }
-    const withoutAlias = expression.replace(/\s+as\s+(?:[\w$-]+|"[^"]+"|`[^`]+`)\s*$/i, '');
-    const sanitized = withoutAlias.replace(/'(?:''|[^'])*'/g, (literal) => ' '.repeat(literal.length));
-    const hasDateSyntax = /\b(?:(?:\w+_trunc|date_part|(?:date|time|timestamp)(?:add|diff))\s*\(|interval\b)/i.test(sanitized);
-    const tokens = hasDateSyntax ? projectionTokens(withoutAlias) : [];
-    const datePartOffsets = new Set([...dateSyntaxTokenIndexes(tokens.map(([part]) => part), dialect)].map((index) => tokens[index].index));
-    const token = /"(?:[^"]|"")+"|`[^`]+`|\b[A-Za-z_][\w$]*\b/g;
-    let match: RegExpExecArray | null;
-    while ((match = token.exec(sanitized))) {
-      if (datePartOffsets.has(match.index) || isDoubleQuotedString(match[0], dialect)) continue;
-      const name = cleanName(match[0]);
-      if (/^\s*\(/.test(sanitized.slice(token.lastIndex)) || keywords.has(name.toLowerCase())) continue;
-      names.add(name);
-    }
-  });
-  return [...names];
 }
 
 const projectionKeywords = new Set([
@@ -320,6 +307,121 @@ function isDoubleQuotedString(token: string, dialect: SqlDialect) {
   return dialect === 'bigquery' && token.startsWith('"');
 }
 
+type ControlInput = NonNullable<ColumnProjection['controls']>[number];
+
+// Expressions inside an aggregate's FILTER and ORDER BY belong to that
+// aggregate alone. Use token offsets to avoid splitting on nested functions,
+// commas in literals or a second aggregate in the same expression.
+function projectionModifiers(value: string, dialect: SqlDialect) {
+  const tokens = [...sqlTokens(value)].filter(token => token.kind !== 'comment');
+  const edits: { start: number; end: number; replacement: string }[] = [];
+  const controls: ControlInput[] = [];
+  const opens: number[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const word = tokens[i].text.toLowerCase();
+    const previous = tokens[i - 1]?.text;
+    const next = tokens[i + 1]?.text.toLowerCase();
+    if (word === '(') opens.push(i);
+    if (word === ')') opens.pop();
+
+    const window = word === 'over' && previous === ')' && next;
+    const filter = word === 'filter' && previous === ')' && next === '(' && /^where$/i.test(tokens[i + 2]?.text);
+    const within = word === 'within' && previous === ')' && next === 'group' && tokens[i + 2]?.text === '(';
+    const ordered = word === 'order' && next === 'by' && opens.length > 0;
+    if (!window && !filter && !within && !ordered) continue;
+
+    const open = ordered ? opens.at(-1)! : i + (within ? 2 : 1);
+    let end = open;
+    if (tokens[open].text === '(') {
+      let depth = 1;
+      while (depth && end + 1 < tokens.length) {
+        const text = tokens[++end].text;
+        if (text === '(') depth++;
+        if (text === ')') depth--;
+      }
+      if (depth) continue;
+    }
+    const start = tokens[i].start;
+    let stop = tokens[end].end;
+    let replacement = ' ';
+    if (window) {
+      controls.push(...windowInputs(value.slice(tokens[open].start, stop), dialect));
+    } else if (filter) {
+      controls.push(...clauseInputs(value.slice(tokens[i + 2].end, tokens[end].start), 'FILTER', dialect));
+    } else {
+      const order = within ? open + 1 : i;
+      if (!/^order$/i.test(tokens[order]?.text) || !/^by$/i.test(tokens[order + 1]?.text)) continue;
+      const keys = value.slice(tokens[order + 1].end, tokens[end].start);
+      // Ordered-set statistics return the measured expression itself.
+      if (within && /\b(?:percentile_cont|percentile_disc|mode)\s*\([^()]*\)\s*$/i.test(value.slice(0, start))) {
+        replacement = ' + (' + stripSortDirection(keys) + ')';
+      } else {
+        controls.push(...clauseInputs(keys, 'Aggregate order', dialect));
+      }
+      if (ordered) {
+        // The closing parenthesis belongs to the enclosing aggregate.
+        stop = tokens[end].start;
+        opens.pop();
+      }
+    }
+    edits.push({ start, end: stop, replacement });
+    i = end;
+  }
+  let direct = value;
+  for (const { start, end, replacement } of edits.reverse()) direct = direct.slice(0, start) + replacement + direct.slice(end);
+  return { direct, controls };
+}
+
+function stripSortDirection(text: string) {
+  return splitSelectExpressions(text).map(item => {
+    const tokens = [...topLevelTokens(item)];
+    let end = tokens.length;
+    if (/^(?:first|last)$/i.test(tokens[end - 1]?.text) && /^nulls$/i.test(tokens[end - 2]?.text)) end -= 2;
+    if (end > 1 && /^(?:asc|desc)$/i.test(tokens[end - 1]?.text) && tokens[end - 2].text !== '.') end--;
+    return item.slice(0, tokens[end]?.start).trim();
+  }).join(', ');
+}
+
+// Identify syntax by position, so year and day still work as column names.
+function expressionSyntaxIndexes(parts: string[], dialect: SqlDialect) {
+  const indexes = dateSyntaxTokenIndexes(parts, dialect);
+  const unit = /^(?:microseconds?|milliseconds?|seconds?|minutes?|hours?|days?|weeks?|months?|quarters?|years?)$/i;
+  for (let i = 0; i < parts.length; i++) {
+    if (parts[i - 1] === '.') continue;
+    const word = parts[i].toLowerCase();
+    if (word === 'extract' && parts[i + 1] === '(') {
+      const week = /^week$/i.test(parts[i + 2]) && parts[i + 3] === '(' && weekday.test(parts[i + 4]) && parts[i + 5] === ')';
+      const from = week ? i + 6 : i + 3;
+      if (/^from$/i.test(parts[from])) {
+        for (let pos = i; pos <= from; pos++) indexes.add(pos);
+      }
+    }
+    if (word === 'trim' && parts[i + 1] === '(' && /^(?:leading|trailing|both)$/i.test(parts[i + 2])) indexes.add(i + 2);
+    if (word === 'interval' && parts[i + 1]?.startsWith("'")) {
+      indexes.add(i);
+      if (unit.test(parts[i + 2] ?? '')) {
+        indexes.add(i + 2);
+        if (/^to$/i.test(parts[i + 3]) && unit.test(parts[i + 4])) {
+          indexes.add(i + 3);
+          indexes.add(i + 4);
+        }
+      }
+    }
+    if (word === 'interval' && (dialect === 'bigquery' || dialect === 'generic') &&
+      /^\d+$/.test(parts[i + 1] ?? '') && (unit.test(parts[i + 2] ?? '') || datePart.test(parts[i + 2] ?? ''))) {
+      indexes.add(i);
+      indexes.add(i + 2);
+    }
+    if (word === 'at' && /^time$/i.test(parts[i + 1]) && /^zone$/i.test(parts[i + 2])) {
+      indexes.add(i);
+      indexes.add(i + 1);
+      indexes.add(i + 2);
+    }
+  }
+  return indexes;
+}
+
+
 function readProjection(expression: string, index: number, dialect: SqlDialect): ColumnProjection {
   const isColumnIdentifier = (token: string | undefined): token is string => Boolean(token &&
     ((isQuotedIdentifier(token) && !isDoubleQuotedString(token, dialect)) || /^[A-Za-z_][\w$]*$/.test(token)));
@@ -352,27 +454,13 @@ function readProjection(expression: string, index: number, dialect: SqlDialect):
     if (path) return { name: cleanName(alias ?? value), identifier: alias, expression: value, inputs: [{ parts: path[1].split('.') }] };
   }
   const syntax = maskSqlQuotes(value);
-  const windows = /\bover\b/i.test(syntax) ? [...sqlTokens(value)].filter(token => token.kind !== 'comment') : [];
-  const spans: { start: number; end: number; text: string }[] = [];
-  for (const [i, token] of windows.entries()) {
-    if (token.text.toLowerCase() !== 'over' || windows[i - 1]?.text !== ')' || !windows[i + 1]) continue;
-    let end = i + 1;
-    if (windows[end].text === '(') {
-      let depth = 1;
-      while (depth && end + 1 < windows.length) {
-        const item = windows[++end].text;
-        if (item === '(') depth++;
-        if (item === ')') depth--;
-      }
+  if (/\b(?:over|filter|within\s+group|order\s+by)\b/i.test(syntax)) {
+    const { direct, controls } = projectionModifiers(value, dialect);
+    if (direct !== value) {
+      const base = readProjection(direct.trim(), index, dialect);
+      return { name: cleanName(alias ?? value), identifier: alias, expression: value, inputs: base.inputs,
+        controls: [...(base.controls ?? []), ...controls], issue: base.issue };
     }
-    spans.push({ start: token.start, end: windows[end].end, text: value.slice(windows[i + 1].start, windows[end].end) });
-  }
-  if (spans.length) {
-    let direct = value;
-    for (const span of spans.reverse()) direct = direct.slice(0, span.start) + direct.slice(span.end);
-    const base = readProjection(direct.trim(), index, dialect);
-    const controls = spans.flatMap(({ text }) => windowInputs(text, dialect));
-    return { name: cleanName(alias ?? value), identifier: alias, expression: value, inputs: base.inputs, controls, issue: base.issue };
   }
   const parts = tokens.map((token) => token[0]);
   const identifierPath = parts.length % 2 === 1 && parts.every((part, position) =>
@@ -403,9 +491,9 @@ function readProjection(expression: string, index: number, dialect: SqlDialect):
       issue: plain ? 'Wildcard projections need an explicit column list or schema information.' : 'Wildcard modifiers need an explicit column list.',
     };
   }
-  const dateParts = dateSyntaxTokenIndexes(parts, dialect);
-  const hasUnsupportedInterval = parts.some((token, index) => /^interval$/i.test(token) && !dateParts.has(index));
-  if (hasUnsupportedInterval || /\b(?:select|over|within\s+group|extract|collate|at\s+time\s+zone|using|filter|trim|position)\b/i.test(syntax)
+  const dateParts = expressionSyntaxIndexes(parts, dialect);
+  const unsupportedDate = parts.some((token, index) => /^(interval|extract)$/i.test(token) && !dateParts.has(index) && parts[index - 1] !== '.');
+  if (unsupportedDate || /\b(?:select|over|within\s+group|collate|using|filter)\b/i.test(syntax)
     || /(?:\bas|::)\s*\w+\s*</i.test(syntax)
     || /[{}:@?$]/.test(syntax.replaceAll('::', '').replace(/[\w]+\$[\w$]*/g, ''))) {
     return { name, identifier, expression: value, inputs: [], issue: 'This SQL expression needs syntax beyond the column tracer.' };
@@ -446,9 +534,11 @@ function readProjection(expression: string, index: number, dialect: SqlDialect):
   return { name, identifier, expression: value, inputs, issue };
 }
 
-function clauseInputs(text: string, role: string, dialect: SqlDialect) {
-  const expression = text.replace(/\b(?:asc|desc|nulls\s+(?:first|last)|exists)\b/gi, ' ');
-  return readProjection('(' + expression + ')', 0, dialect).inputs.map(input => ({ ...input, role }));
+function clauseInputs(text: string, role: string, dialect: SqlDialect): ControlInput[] {
+  const value = /order$/i.test(role) || role === 'ORDER BY' ? stripSortDirection(text) : text;
+  const expression = value.replace(/\bexists\s+(?=__subquery_)/gi, ' ');
+  const projection = readProjection('(' + expression + ')', 0, dialect);
+  return [...projection.inputs, ...(projection.controls ?? [])].map(input => ({ ...input, role }));
 }
 
 function windowInputs(text: string, dialect: SqlDialect) {
@@ -464,14 +554,14 @@ function windowInputs(text: string, dialect: SqlDialect) {
 
 function selectProjections(sql: string, dialect: SqlDialect, columnAliases: string[] = []) {
   const branches = splitSetQuery(sql).parts;
-  const expressions = splitSelectExpressions(topLevelSelectList(branches[0]));
+  const expressions = splitSelectExpressions(projectionList(branches[0]));
   const windows = /\bwindow\b/i.test(sql) ? namedWindows(selectClauses(sql)) : new Map<string, string>();
   const columns = expressions.map((expression, index) => {
     const column = readProjection(expression, index, dialect);
     for (const [key, definition] of windows) {
       const tokens = [...sqlTokens(column.expression)];
       if (tokens.some((token, i) => token.text.toLowerCase() === 'over' && tokens[i + 1] && normalizeSql(tokens[i + 1].text) === key)) {
-        column.controls = windowInputs(definition.slice(definition.indexOf('(')), dialect);
+        column.controls = [...(column.controls ?? []), ...windowInputs(definition.slice(definition.indexOf('(')), dialect)];
       }
     }
     return column;
@@ -614,32 +704,18 @@ function maskSubqueries(sql: string, createId: () => string) {
   return { masked: masked + sql.slice(cursor), definitions };
 }
 
-function referencedColumns(sql: string, ref: RelationReference, scopeRefs: RelationReference[], branches: { sql: string; refs: RelationReference[] }[], dialect: SqlDialect) {
+function referencedColumns(ref: RelationReference, columns: ColumnProjection[], singleSource: boolean) {
   const names = new Set<string>();
-  const targetName = ref.name.toLowerCase();
-
-  branches.forEach(({ sql: branch, refs: branchRefs }) => {
-    const matchingRefs = branchRefs.filter((branchRef) => branchRef.name.toLowerCase() === targetName);
-    if (!matchingRefs.length) return;
-    const selectList = topLevelSelectList(branch);
-    const qualifiedProjectionText = dialect === 'bigquery'
-      ? maskSqlTokens(selectList, 'quoted', ' ', (token) => !token.startsWith('`'))
-      : selectList;
-    const fieldsBeforeBranch = names.size;
-    const aliases = new Set(matchingRefs.map((branchRef) => cleanName(branchRef.alias || branchRef.name.split('.').pop() || branchRef.name)));
-    aliases.add(cleanName(ref.alias || ref.name.split('.').pop() || ref.name));
-    aliases.forEach((alias) => {
-      const escaped = alias.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const qualified = new RegExp(`\\b${escaped}\\.([\\w"\`-]+|\\*)`, 'gi');
-      let match: RegExpExecArray | null;
-      while ((match = qualified.exec(qualifiedProjectionText))) names.add(cleanName(match[1]));
-    });
-    if (/(?:^|,)\s*(?:distinct\s+)?\*(?=\s*(?:,|$))/i.test(selectList)) names.add('*');
-    if (branchRefs.length === 1 && names.size === fieldsBeforeBranch) unqualifiedProjectionColumns(selectList, dialect).forEach((name) => names.add(name));
-  });
-
-  if (!names.size && scopeRefs.length === 1) unqualifiedProjectionColumns(topLevelSelectList(sql), dialect).forEach((name) => names.add(name));
-  return [...names].map((name) => ({ name }));
+  const matches = (parts: string[]) => ref.qualifiers.some(q => qualifiedMatch(q, parts));
+  for (const column of columns) {
+    if (column.wildcard && (!column.wildcard.length || matches(column.wildcard))) names.add('*');
+    for (const { parts } of [...column.inputs, ...(column.controls ?? [])]) {
+      if (parts.length === 1 ? singleSource : matches(parts.slice(0, -1))) {
+        names.add(cleanName(parts[parts.length - 1]));
+      }
+    }
+  }
+  return [...names].map(name => ({ name }));
 }
 
 function joinColumns(condition?: string) {
@@ -739,7 +815,7 @@ function references(sql: string, subqueries = new Map<string, { label: string; s
     const joinOperator = join === 'from' ? undefined : operator.replace(/\s+/g, ' ').replace(' outer ', ' ')
       .replace(/^(natural )?join$/, '$1inner join').toUpperCase();
     const predicate = join === 'from' || join === 'cross' ? undefined : joinPredicate(normalized, relationPattern.lastIndex);
-    if (scope && isOuter && (operator.startsWith('natural') || predicate?.clause === 'USING')) scope.mergesJoinColumns = true;
+    if (scope && isOuter && operator.startsWith('natural')) scope.mergesJoinColumns = true;
     const usingColumns = predicate?.clause === 'USING' ? predicate.value.match(/^\(([\s\S]*)\)$/)?.[1] : undefined;
     let condition = predicate?.clause === 'USING' ? 'USING ' + predicate.value : predicate?.value;
     if (condition && subqueries.size) {
@@ -748,7 +824,8 @@ function references(sql: string, subqueries = new Map<string, { label: string; s
         condition = condition.slice(0, token.start) + '(' + subqueries.get(token.text)!.sql + ')' + condition.slice(token.end);
       }
     }
-    const joinColumns = usingColumns && splitSelectExpressions(usingColumns).map(cleanName).filter(Boolean);
+    const joinColumns = usingColumns && splitSelectExpressions(usingColumns).filter(Boolean);
+    if (scope && isOuter && predicate?.clause === 'USING' && !joinColumns?.length) scope.mergesJoinColumns = true;
     const name = token?.name || raw;
     const qualifier = token?.name ?? rawToken;
     const qualifierParts = qualifier.match(/`[^`]+`|"(?:[^"]|"")+"|[^.]+/g) ?? [qualifier];
@@ -857,21 +934,34 @@ export function parseSql(sql: string, dialect: SqlDialect = defaultSqlDialect): 
       collect(definition.sql, definition.id, undefined, bindings);
     }
     const { refs: scopeRefs, outerRefs, issues } = references(masked, subqueries, scope);
-    const controls = selectClauses(masked).flatMap(({ clause, sql }) => {
+    const controls: ControlInput[] = selectClauses(masked).flatMap(({ clause, sql }) => {
+      if (clause === 'DISTINCT' && /^distinct\s+on\s*\(/i.test(sql)) {
+        return clauseInputs(sql.replace(/^distinct\s+on\s*/i, ''), 'DISTINCT ON', dialect);
+      }
       if (!['WHERE', 'HAVING', 'QUALIFY', 'GROUP BY', 'ORDER BY'].includes(clause)) return [];
       const expression = sql.replace(/^\w+(?:\s+by\b)?\s*/i, '');
-      return clauseInputs(expression, clause, dialect).flatMap(input => {
-        if (subqueries.has(input.parts[0])) return [];
-        const alias = clause !== 'WHERE' && input.parts.length === 1 && projectedColumns.find(field =>
-          field.identifier && sameIdentifier(field.identifier, input.parts[0]));
-        return alias ? alias.inputs.map(value => ({ ...value, role: clause })) : [input];
+      const positional = clause === 'GROUP BY' || clause === 'ORDER BY';
+      const items = positional ? splitSelectExpressions(expression) : [expression];
+      return items.flatMap((item): ControlInput[] => {
+        const key = clause === 'ORDER BY' ? stripSortDirection(item) : item;
+        // Resolve after applying the schema. SELECT * can change the position of every following item.
+        if (positional && /^[1-9]\d*$/.test(key)) return [{ parts: [key], role: clause, ordinal: Number(key) }];
+        return clauseInputs(key, clause, dialect).flatMap(input => {
+          if (subqueries.has(input.parts[0])) return [];
+          const matches = clause === 'WHERE' || input.parts.length !== 1 ? [] : projectedColumns.filter(field =>
+            field.identifier && sameIdentifier(field.identifier, input.parts[0]));
+          return matches.length === 1 ? matches[0].inputs.map(value => ({ ...value, role: clause })) : [input];
+        });
       });
     });
+    let relationCount = 0;
     for (const ref of outerRefs) {
+      relationCount++;
       if (ref.joinColumns?.length) scope.using = [...new Set([...(scope.using ?? []), ...ref.joinColumns])];
       if (ref.condition && !ref.joinColumns?.length && !/^using\b/i.test(ref.condition)) controls.push(...clauseInputs(ref.condition, 'JOIN', dialect));
       for (const name of ref.joinColumns ?? []) {
-        for (const relation of outerRefs) controls.push({ parts: [...identifierParts(relation.qualifiers[0]), name], role: 'JOIN' });
+        // A later join does not participate in this equality.
+        controls.push({ parts: [name], role: 'JOIN', usingEnd: relationCount });
       }
     }
     for (const control of controls) {
@@ -882,13 +972,11 @@ export function parseSql(sql: string, dialect: SqlDialect = defaultSqlDialect): 
       for (const column of projectedColumns) column.controls = [...(column.controls ?? []), ...controls];
     }
     for (const reason of issues) relationIssues.push({ nodeId: target, reason });
-    // Set branches have already been collected in separate scopes.
-    const branches = [{ sql: masked, refs: scopeRefs }];
     scopeRefs.forEach((ref) => {
       const bound = ref.kind === 'cte' && ref.identifier ? bindings.get(bindingKey(ref.identifier ?? ref.name)) : undefined;
       const cte = bound ? { name: bound } : undefined;
       const from = bound ?? (ctes.some(item => item.name === ref.name) ? 'source:' + ref.name : ref.name);
-      if (outerRefs.has(ref)) scope.relations.push({ nodeId: from, qualifiers: ref.qualifiers, ...(ref.join === 'filter' && { membershipOnly: true }) });
+      if (outerRefs.has(ref)) scope.relations.push({ nodeId: from, qualifiers: ref.qualifiers, usingKeys: ref.joinColumns, ...(ref.join === 'filter' && { membershipOnly: true }) });
       const sourceAlias = ref.alias || ref.name.split('.').pop();
       const columns = ref.joinColumns?.length ? ref.joinColumns : joinColumns(ref.condition);
       const joinClauses = ref.joinOperator ? [{ operator: ref.joinOperator, condition: ref.condition }] : undefined;
@@ -907,7 +995,7 @@ export function parseSql(sql: string, dialect: SqlDialect = defaultSqlDialect): 
       aliasesByNode.set(from, aliases);
       if (!cte && !subqueries.has(from)) {
         external.set(from, { label: ref.name, sqlIdentifier: ref.identifier, kind: ref.kind === 'cte' ? 'source' : ref.kind });
-        const fields = referencedColumns(masked, ref, scopeRefs, branches, dialect);
+        const fields = referencedColumns(ref, projectedColumns, scopeRefs.length === 1);
         externalFields.set(from, [...new Map([...(externalFields.get(from) || []), ...fields].map((field) => [field.name, field])).values()]);
       }
       rawEdges.push({ from, to: target, kind: ref.join, condition: ref.condition, joinClauses, joinColumns: columns, sourceAlias });
@@ -933,7 +1021,7 @@ export function parseSql(sql: string, dialect: SqlDialect = defaultSqlDialect): 
       }
       if (definition.type === 'scalar') {
         rawEdges.push({ from: definition.id, to: target, kind: 'from' });
-        const expressions = splitSelectExpressions(topLevelSelectList(masked));
+        const expressions = splitSelectExpressions(projectionList(masked));
         const index = expressions.findIndex(expression => expression.includes(definition.id));
         if (index >= 0) {
           const column = scope.columns[index];
