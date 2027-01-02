@@ -33,7 +33,8 @@ function topLevelSelectList(sql: string) {
 export function splitSetQuery(sql: string) {
   const parts: string[] = [];
   const operators: string[] = [];
-  if (!/\b(?:union|intersect|except)\b/i.test(sql)) return { parts: [sql], operators };
+  const orderKeys: string[] = [];
+  if (!/\b(?:union|intersect|except)\b/i.test(sql)) return { parts: [sql], operators, orderKeys };
   const statement = stripSqlComments(sql);
   const tokens = [...topLevelTokens(statement)];
   let start = 0;
@@ -48,9 +49,15 @@ export function splitSetQuery(sql: string) {
     operators.push(statement.slice(token.start, tokens[end].end));
     start = tokens[end].end;
   }
-  const last = statement.slice(start).trim();
+  // Unparenthesized sorting and pagination apply to the combined result.
+  const suffix = operators.length ? tokens.find((token, i) => token.start >= start && token.kind === 'code'
+    && (/^(limit|offset|fetch)$/i.test(token.text) && token.start > start && !/^(select|as|[.,])$/i.test(tokens[i - 1]?.text) || (/^order$/i.test(token.text) && /^by$/i.test(tokens[i + 1]?.text)))) : undefined;
+  const tail = suffix ? statement.slice(suffix.start) : '';
+  const order = selectClauses(tail).find(entry => entry.clause === 'ORDER BY');
+  if (order) orderKeys.push(...splitSelectExpressions(order.sql.replace(/^order\s+by\s+/i, '')).map(stripSortDirection));
+  const last = statement.slice(start, suffix?.start).trim();
   if (last) parts.push(last);
-  return { parts: parts.length ? parts : [statement], operators };
+  return { parts: parts.length ? parts : [statement], operators, orderKeys };
 }
 
 // DISTINCT ON contains selection keys before the first projected value.

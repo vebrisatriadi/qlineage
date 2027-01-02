@@ -230,6 +230,15 @@ export function rowInputLocations(result: ParseResult, nodeId: string, role: str
   if (!scope?.columns.length) return [];
   const { resolve } = getColumnResolver(result);
   const pending: ProjectionLocation[] = [];
+  // Even with identical SQL, expanding a revised schema may bind a
+  // positional clause to a different projected expression.
+  for (const input of scope.columns[0].controls ?? []) {
+    if (input.role !== role || !input.ordinal) continue;
+    const index = input.ordinal - 1;
+    if (scope.columns[index] && !scope.columns.slice(0, index + 1).some(c => c.wildcard || c.issue)) {
+      pending.push({ nodeId, index });
+    }
+  }
   if (role === 'SET' && scope.set) {
     // The first operator consumes the first two branches. Later operators
     // also consume the accumulated rows from preceding UNION ALL branches.

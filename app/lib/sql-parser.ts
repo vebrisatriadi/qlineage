@@ -135,7 +135,7 @@ export function parseSql(sql: string, dialect: SqlDialect = defaultSqlDialect): 
       }
       body = nested.finalSql;
     }
-    const { parts, operators } = splitSetQuery(body);
+    const { parts, operators, orderKeys } = splitSetQuery(body);
     const scope: ProjectionScope = { columns: [], relations: [], incomplete: false, columnAliases };
     if (parts.length > 1) {
       if (operators.some(operator => /by\s+name/i.test(operator)) && !['generic','bigquery','snowflake','databricks'].includes(dialect)) {
@@ -150,8 +150,8 @@ export function parseSql(sql: string, dialect: SqlDialect = defaultSqlDialect): 
         rawEdges.push({ from: id, to: target, kind: 'from', condition: operators[index - 1] });
         return id;
       });
-      scope.set = { ids, operators };
-      scope.columns = setColumns(ids.map(id => projections.get(id)!.columns), ids, operators, columnAliases);
+      scope.set = { ids, operators, orderKeys };
+      scope.columns = setColumns(ids.map(id => projections.get(id)!.columns), ids, operators, columnAliases, orderKeys);
       if (scope.columns.some(field => field.issue) && !ids.some(id => projections.get(id)!.columns.some(field => field.wildcard))) {
         relationIssues.push({ nodeId: target, reason: 'Check set operation column counts, names and wildcards.' });
       }

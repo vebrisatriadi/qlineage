@@ -38,7 +38,8 @@ export function matchingSourceColumns(names: string[], requested: string) {
   return names.filter((name) => sameIdentifier(columnIdentifier(name), requested));
 }
 
-export function applyRelationSchema(result: ParseResult, schema: RelationSchema): ParseResult {
+export function applyRelationSchema(result: ParseResult, schema: RelationSchema) {
+  const missingSchemas = new Set<string>();
   const sourceColumns = new Map<string, string[]>();
   for (const node of result.nodes) {
     if ((node.kind === 'source' || node.kind === 'model') && Object.hasOwn(schema, node.label)) {
@@ -56,7 +57,7 @@ export function applyRelationSchema(result: ParseResult, schema: RelationSchema)
     visiting.add(id);
 
     const branches = scope.set?.ids.map(branch => expand(branch)?.columns ?? []);
-    const initial = scope.set && branches ? setColumns(branches, scope.set.ids, scope.set.operators, scope.columnAliases) : scope.columns;
+    const initial = scope.set && branches ? setColumns(branches, scope.set.ids, scope.set.operators, scope.columnAliases, scope.set.orderKeys) : scope.columns;
     const columns = initial.flatMap((column) => {
       const wildcard = column.wildcard;
       if (!wildcard) return [column];
@@ -67,6 +68,12 @@ export function applyRelationSchema(result: ParseResult, schema: RelationSchema)
         : scope.relations.filter(relation => !relation.outer && !relation.membershipOnly);
       if (!relations.length || (wildcard.length && relations.length !== 1)) return [column];
 
+      const missing = relations.filter(r => !sourceColumns.has(r.nodeId) && !result.projections.has(r.nodeId));
+      if (missing.length) {
+        const names = missing.map(r => result.nodes.find(node => node.id === r.nodeId)?.label ?? r.nodeId);
+        for (const name of names) missingSchemas.add(name);
+        return [{ ...column, issue: 'Missing schema information for ' + names.join(', ') + '. The wildcard cannot be expanded.' }];
+      }
       const fields: ColumnProjection[] = [];
       for (const relation of relations) {
         const boundary = fields.length;
@@ -127,5 +134,5 @@ export function applyRelationSchema(result: ParseResult, schema: RelationSchema)
     const fields = projections.get(node.id)?.columns.map(({ name }) => ({ name }));
     return fields ? { ...node, fields, columns: fields.length } : node;
   });
-  return { ...result, nodes, projections, sourceColumns };
+  return { ...result, nodes, projections, sourceColumns, missingSchemas };
 }
