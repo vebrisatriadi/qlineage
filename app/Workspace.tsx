@@ -3,6 +3,8 @@
 import { ChangeEvent, MouseEvent as ReactMouseEvent, WheelEvent as ReactWheelEvent, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { SqlEditor } from './components/SqlEditor';
 import type { SqlJumpRequest } from './components/SqlEditor';
+import { VersionHistory } from './components/VersionHistory';
+import type { ComparisonPair } from './components/VersionHistory';
 import { SqlComparison } from './components/SqlComparison';
 import { NodeSearch } from './components/NodeSearch';
 import { ColumnInspector } from './components/ColumnInspector';
@@ -19,7 +21,7 @@ import type { SqlDialect } from './lib/sql-dialect';
 import { findSelectStarWarnings } from './lib/sql-lint';
 import { parseSql, validateSql } from './lib/sql-parser';
 import { breakableIdentifier, kindLabel } from './lib/lineage-types';
-import { downloadWorkspaceBackup, loadWorkspaceLibrary, manageWorkspaceQuery, parseWorkspaceSnapshot, saveWorkspace } from './lib/workspace-storage';
+import { downloadWorkspaceBackup, loadWorkspaceLibrary, manageWorkspaceQuery, parseHistoryBackup, queryHistory, parseWorkspaceSnapshot, saveWorkspace } from './lib/workspace-storage';
 import type { FlowEdge, FlowNode, JoinKind, NodeKind, ParseResult } from './lib/lineage-types';
 import type { GraphViewport, WorkspaceAction, WorkspaceLayout, WorkspaceLibrary, WorkspaceSnapshot } from './lib/workspace-storage';
 
@@ -704,6 +706,8 @@ export default function Workspace() {
   const [sqlWarnings, setSqlWarnings] = useState<string[]>([]);
   const [showEditor, setShowEditor] = useState(true);
   const [showInspector, setShowInspector] = useState(false);
+  const [versionPanel, setVersionPanel] = useState<'save' | 'history' | null>(null);
+  const [pair, setPair] = useState<ComparisonPair>();
   const [showComparison, setShowComparison] = useState(false);
   const [darkMode, setDarkMode] = useState(false);
   const [leftWidth, setLeftWidth] = useState(388);
@@ -721,6 +725,7 @@ export default function Workspace() {
   const saveAttempt = useRef(0);
   const switchingQuery = useRef(false);
   const uploadRequest = useRef(0);
+  const persistedStamp = useRef(0);
   const lastWorkspaceStamp = useRef(0);
   const activeId = library?.activeId;
   const activeName = library?.queries.find((query) => query.id === activeId)?.name;
@@ -779,7 +784,10 @@ export default function Workspace() {
     setViewportRequest({ kind: 'center', nodeId: node.id });
   };
   const updateWorkspaceLayout = useCallback((layout: WorkspaceLayout) => {
-    setWorkspaceLayout(layout);
+    setWorkspaceLayout(current => {
+      if (current && current.viewport === layout.viewport && current.nodePositions === layout.nodePositions) return current;
+      return layout;
+    });
   }, []);
   useEffect(() => {
     if (selected) return;
@@ -813,6 +821,7 @@ export default function Workspace() {
   }, [clearTrace]);
   const markDraftSaved = useCallback((snapshot: WorkspaceSnapshot) => {
     saveAttempt.current++;
+    persistedStamp.current = snapshot.savedAt;
     lastWorkspaceStamp.current = Math.max(lastWorkspaceStamp.current, snapshot.savedAt);
     setSavedDraft(snapshot);
     setFailedDraft(null);
@@ -841,15 +850,21 @@ export default function Workspace() {
     const request = ++saveAttempt.current;
     const snapshot = stampDraft();
     try {
-      const saved = await saveWorkspace(activeId, snapshot);
+      const expected = persistedStamp.current;
+      persistedStamp.current = snapshot.savedAt;
+      const saved = await saveWorkspace(activeId, snapshot, expected);
+      if (!saved && request === saveAttempt.current) persistedStamp.current = savedDraft?.savedAt ?? 0;
       if (request === saveAttempt.current) {
         if (saved) setSavedDraft(snapshot);
         setFailedDraft(saved ? null : snapshot);
       }
     } catch {
-      if (request === saveAttempt.current) setFailedDraft(snapshot);
+      if (request === saveAttempt.current) {
+        persistedStamp.current = savedDraft?.savedAt ?? 0;
+        setFailedDraft(snapshot);
+      }
     }
-  }, [activeId, needsSave, stampDraft]);
+  }, [activeId, needsSave, savedDraft, stampDraft]);
   useEffect(() => {
     if (!needsSave) return;
     const timer = window.setTimeout(() => { void saveDraft(); }, 450);
@@ -869,7 +884,7 @@ export default function Workspace() {
     switchingQuery.current = true;
     uploadRequest.current++;
     try {
-      const { library, snapshot } = await manageWorkspaceQuery(activeId, needsSave ? stampDraft() : null, action);
+      const { library, snapshot } = await manageWorkspaceQuery(activeId, needsSave ? stampDraft() : null, action, persistedStamp.current);
       setLibrary(library);
       const keepView = action.type === 'rename' && (sameDraft(snapshot, draft) || (!needsSave && snapshot.savedAt === savedDraft?.savedAt));
       if (!keepView) restoreDraft(snapshot);
@@ -923,6 +938,20 @@ export default function Workspace() {
       setTimeout(() => setNotice(''), 2400);
     }
   };
+  async function restoreVersion(action: { type: 'restore'; number: number }, revision: number) {
+    if (!activeId || switchingQuery.current) throw new Error('Query unavailable.');
+    switchingQuery.current = true;
+    try {
+      const { restored } = await queryHistory(activeId, { action, revision, draft: stampDraft(), expected: persistedStamp.current });
+      if (!restored) throw new Error('Restore failed.');
+      restoreDraft(restored);
+      markDraftSaved(restored);
+      setValidationErrors(validateSql(restored.sql));
+      setVersionPanel(null);
+    } finally {
+      switchingQuery.current = false;
+    }
+  }
   const visualizeSql = useCallback((value: string, isExample = false) => {
     const errors = validateSql(value);
     setValidationErrors(errors);
@@ -932,6 +961,15 @@ export default function Workspace() {
       return;
     }
 
+    if (activeId) {
+      void queryHistory(activeId, {
+        action: { type: 'automatic', body: { sql: value, schema, dialect } },
+        expected: persistedStamp.current,
+      }).catch(() => {
+        setNotice('Version save failed. Check local storage or changes in another tab.');
+        setTimeout(() => setNotice(''), 5000);
+      });
+    }
     setWorkspaceLayout(null);
     setParsedSql(value);
     clearTrace();
@@ -947,21 +985,27 @@ export default function Workspace() {
     if (isExample) setSql(value);
     if (isExample || compactLayout) focusWorkspaceControl('lineage-graph');
     setNotice('');
-  }, [clearTrace]);
+  }, [activeId, clearTrace, dialect, schema]);
   const visualize = useCallback(() => visualizeSql(sql), [sql, visualizeSql]);
   const tryExample = workspaceLoaded && !sql.trim() && !result.nodes.length
     ? () => visualizeSql(exampleSql, true)
     : undefined;
   useEffect(() => {
     const handleShortcut = (event: KeyboardEvent) => {
-      if (!workspaceLoaded || workspaceTool || showComparison || event.isComposing || (!event.metaKey && !event.ctrlKey) || event.key !== 'Enter') return;
+      if (!workspaceLoaded || workspaceTool || showComparison || versionPanel || event.isComposing || (!event.metaKey && !event.ctrlKey)) return;
+      if (event.key.toLowerCase() === 's' && activeId && sql.trim()) {
+        event.preventDefault();
+        setVersionPanel('save');
+        return;
+      }
+      if (event.key !== 'Enter') return;
       event.preventDefault();
       event.stopPropagation();
       visualize();
     };
     window.addEventListener('keydown', handleShortcut, true);
     return () => window.removeEventListener('keydown', handleShortcut, true);
-  }, [showComparison, visualize, workspaceLoaded, workspaceTool]);
+  }, [showComparison, visualize, workspaceLoaded, workspaceTool, versionPanel, activeId, sql]);
   const upload = async (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.currentTarget.files?.[0];
     event.currentTarget.value = '';
@@ -972,6 +1016,17 @@ export default function Workspace() {
       const text = await file.text();
       if (uploadRequest.current !== request) return;
       if (file.name.toLowerCase().endsWith('.json')) {
+        const backup = parseHistoryBackup(text);
+        if (backup && !activeId) {
+          setNotice('Local storage unavailable. Enable browser storage to import history.');
+          return;
+        }
+        if (backup) {
+          await changeQuery({ type: 'create', name: 'Imported query', backup });
+          setNotice('Imported query with version history');
+          setTimeout(() => setNotice(''), 2400);
+          return;
+        }
         const snapshot = parseWorkspaceSnapshot(text);
         if (snapshot) restoreDraft(snapshot);
         message = snapshot ? `${file.name} restored` : `${file.name}: invalid workspace backup`;
@@ -1050,6 +1105,10 @@ export default function Workspace() {
               <span role="status">{saveLabel}</span>
               {saveFailed && <button type="button" className="retry-save" onClick={() => void saveDraft()}>Retry</button>}
             </div>
+          </div>
+          <div className="version-actions">
+            <button className="history-button" disabled={!activeId} onClick={() => setVersionPanel('history')}>History</button>
+            <button className="history-button" aria-keyshortcuts="Meta+S Control+S" disabled={!activeId || !sql.trim()} onClick={() => setVersionPanel('save')}>Save version</button>
           </div>
           <div className="editor-settings-row">
             <div className="editor-dialect">
@@ -1157,7 +1216,10 @@ export default function Workspace() {
         ) : null}
       </aside>}
     </main>
-    {showComparison && <SqlComparison currentSql={sql} schema={schema} dialect={dialect} onClose={() => setShowComparison(false)} />}
+    {versionPanel && activeId && <VersionHistory queryId={activeId} save={versionPanel === 'save'} draft={{ ...draft, savedAt: savedDraft?.savedAt ?? 0 }}
+      onClose={() => setVersionPanel(null)} onRestore={restoreVersion}
+      onCompare={(selection) => { setPair(selection); setVersionPanel(null); setShowComparison(true); }} />}
+    {showComparison && <SqlComparison pair={pair} currentSql={sql} schema={schema} dialect={dialect} onClose={() => { setShowComparison(false); setPair(undefined); }} />}
     {workspaceTool === 'queries' && library && <QueryDialog library={library} onAction={changeQuery} onClose={() => setWorkspaceTool(null)} />}
     {workspaceTool === 'schema' && <SchemaDialog schema={schema} onSave={(next) => { setSchema(next); setSelectedColumn(null); setWorkspaceTool(null); }} onClose={() => setWorkspaceTool(null)} />}
     <div role="status" aria-atomic="true">

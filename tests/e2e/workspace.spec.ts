@@ -1,3 +1,4 @@
+import { readFile } from 'node:fs/promises';
 import { expect, test } from '@playwright/test';
 
 test('keeps the last graph visible while editing and restores a pending draft after reload', async ({ page }) => {
@@ -271,4 +272,96 @@ test('follows a script through a union and switches to row dependencies', async 
   await expect(all).toHaveAttribute('aria-pressed', 'true');
   await graph.getByText('Lineage analysis', { exact: true }).click();
   await expect(graph.getByText(/projections resolved/)).toBeVisible();
+});
+
+test('compares saved versions and preserves the draft across restore and reload', async ({ page }) => {
+  await page.goto('/app');
+  const editor = page.getByRole('textbox', { name: 'SQL editor' });
+  const history = page.getByRole('button', { name: 'History', exact: true });
+  const dialog = page.getByRole('dialog');
+  const first = 'SELECT amount FROM orders';
+  const second = 'SELECT fee FROM refunds';
+  await expect(history).toBeEnabled();
+  await editor.fill(first);
+  await page.getByRole('button', { name: 'Visualize', exact: true }).click();
+  await page.getByRole('button', { name: 'Visualize', exact: true }).click();
+  await editor.fill(second);
+  await editor.press('Control+s');
+  await dialog.getByLabel('Version note (optional)').fill('Use refund fees');
+  await dialog.getByRole('button', { name: 'Save version', exact: true }).click();
+  await history.click();
+  await expect(dialog).toContainText('2 versions');
+  await dialog.getByRole('button', { name: /^v1\b/ }).click();
+  await dialog.getByRole('combobox').selectOption('2');
+  await dialog.getByRole('button', { name: 'Compare versions' }).click();
+  await dialog.getByRole('button', { name: 'SQL diff' }).click();
+  await expect(dialog.getByLabel('SQL diff', { exact: true })).toContainText('1 added');
+  await dialog.getByRole('button', { name: 'Graph diff' }).click();
+  await expect(dialog.getByRole('button', { name: /Removed.*orders/i }).first()).toBeVisible();
+  await dialog.getByRole('button', { name: 'Close SQL comparison' }).click();
+  await editor.fill('SELECT id FROM draft');
+  await history.click();
+  await dialog.getByRole('button', { name: /^v1\b/ }).click();
+  page.once('dialog', prompt => prompt.accept());
+  await dialog.getByRole('button', { name: 'Restore v1' }).click();
+  await expect(editor).toHaveText(first);
+  await page.reload();
+  await expect(editor).toHaveText(first);
+  await history.click();
+  await expect(dialog).toContainText('4 versions');
+  await expect(dialog).toContainText('Draft before restore');
+  const download = page.waitForEvent('download');
+  await dialog.getByRole('button', { name: 'Backup with history' }).click();
+  const file = await download;
+  await page.keyboard.press('Escape');
+  await page.locator('input[accept*=".sql"]').setInputFiles({
+    name: file.suggestedFilename(), mimeType: 'application/json', buffer: await readFile(await file.path()),
+  });
+  await expect(page.getByRole('button', { name: /current query Imported query/i })).toBeVisible();
+  await history.click();
+  await expect(dialog).toContainText('4 versions');
+});
+
+test('rejects a stale restore in a second tab and keeps the newer draft', async ({ page, context }) => {
+  await page.goto('/app');
+  const editor = page.getByRole('textbox', { name: 'SQL editor' });
+  await expect(page.getByRole('button', { name: 'History', exact: true })).toBeEnabled();
+  await editor.fill('SELECT id FROM orders');
+  await page.getByRole('button', { name: 'Visualize', exact: true }).click();
+  await expect(page.getByText('Saved locally', { exact: true })).toBeVisible();
+  const stale = await context.newPage();
+  await stale.goto('/app');
+  await stale.getByRole('button', { name: 'History', exact: true }).click();
+  const restore = stale.getByRole('button', { name: 'Restore v1' });
+  await expect(restore).toBeVisible();
+  await page.bringToFront();
+  await editor.fill('SELECT changed FROM orders');
+  await expect(page.getByText('Saved locally', { exact: true })).toBeVisible();
+  stale.once('dialog', dialog => dialog.accept());
+  await restore.click();
+  await expect(stale.getByRole('dialog').getByRole('alert')).toContainText('Another tab');
+  await stale.close();
+  await page.reload();
+  await expect(editor).toHaveText('SELECT changed FROM orders');
+});
+
+test('keeps text comparison available for unfinished drafts on a narrow screen', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto('/app');
+  await page.getByRole('button', { name: 'Show SQL editor' }).click();
+  const editor = page.getByRole('textbox', { name: 'SQL editor' });
+  await editor.fill('SELECT amount FROM invoices');
+  await page.getByRole('button', { name: 'Save version', exact: true }).click();
+  const dialog = page.getByRole('dialog');
+  await dialog.getByRole('button', { name: 'Save version', exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  await editor.click();
+  await editor.press('ControlOrMeta+a');
+  await page.keyboard.insertText('SELECT FROM invoices');
+  await expect(editor).toHaveText('SELECT FROM invoices');
+  await expect(page.getByText('Saved locally', { exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'History', exact: true }).click();
+  await dialog.getByRole('button', { name: 'Compare versions' }).click();
+  await expect(dialog.getByRole('region', { name: 'SQL diff' })).toBeVisible();
+  await expect(dialog.getByRole('button', { name: 'Graph diff' })).toBeDisabled();
 });

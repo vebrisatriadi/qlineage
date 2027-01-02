@@ -18,7 +18,7 @@ const topicGroups = [
   {
     id: 'resources',
     title: 'Use the QLineage workspace',
-    topics: ['compare-sql', 'sql-support', 'workspace-privacy'],
+    topics: ['sql-version-history', 'compare-sql', 'sql-support', 'workspace-privacy'],
   },
 ] satisfies { id: string; title: string; topics: GuideTopic[] }[];
 

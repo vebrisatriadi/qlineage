@@ -6,7 +6,7 @@ import { parseRelationSchema } from '../lib/relation-schema';
 import type { RelationSchema } from '../lib/relation-schema';
 import type { WorkspaceAction, WorkspaceLibrary } from '../lib/workspace-storage';
 
-function WorkspaceDialog({ title, onClose, children }: { title: string; onClose: () => void; children: ReactNode }) {
+export function WorkspaceDialog({ title, onClose, children }: { title: string; onClose: () => void; children: ReactNode }) {
   const dialog = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     const element = dialog.current;
@@ -125,7 +125,7 @@ export function QueryDialog({ library, onAction, onClose }: { library: Workspace
         </div>
       </form>}
       {mode === 'delete' && <>
-        <p>Delete <strong>{activeQuery?.name}</strong> and its SQL, graph layout, and schema from this browser?</p>
+        <p>Delete <strong>{activeQuery?.name}</strong> and its SQL, graph layout, schema and entire version history from this browser?</p>
         <div className="workspace-dialog-actions">
           <button className="comparison-use-current" type="button" disabled={pending} onClick={() => { setError(''); setMode('list'); }}>Back</button>
           <button className="run-button delete-query-button" type="button" disabled={pending} onClick={() => void run({ type: 'delete' })}>Delete query</button>

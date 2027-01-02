@@ -21,6 +21,7 @@ QLineage turns a SQL statement into an interactive graph of sources, dbt referen
 | **Column context** | Shows projected fields and detected join fields. |
 | **Column lineage** | Select a projected column to see the source columns and intermediate projections that feed its expression. |
 | **Downstream column impact** | Select a source column to find the intermediate and final output columns that use it. |
+| **[SQL version history](https://qlineage.app/guide/sql-version-history)** | Save a draft with Ctrl/Cmd+S or visualize a changed query. Open History to pin versions, compare two revisions, or restore an earlier query as a new version. |
 | **Version comparison** | Compares filters, joins, grouping, set operations, ordering, limits, and output expressions side by side. |
 | **SQL impact analysis** | Separates changes to individual calculations from possible changes to the rows behind a result. |
 | **SQL guardrails** | Blocks common structural errors, including duplicate CTE names, and flags `SELECT *` as a review warning. |
@@ -30,6 +31,8 @@ QLineage turns a SQL statement into an interactive graph of sources, dbt referen
 ## Privacy and data handling
 
 QLineage analyzes SQL in the browser. It does not execute a query, connect to Snowflake, BigQuery, Redshift, Databricks, PostgreSQL, or another warehouse, and does not send pasted SQL to an application server.
+
+History keeps 50 unpinned automatic versions per query plus manual saves, pins and restores. **Backup with history** includes previous SQL, notes, dialects and schemas. Import that JSON as a separate query. Compare uses each side's saved context and the current parser. SQL diff works on invalid drafts. Graph diff shows changed relations and connections alongside impact analysis.
 
 Named queries are stored in the browser's IndexedDB database. Theme preference is stored in `localStorage`. Use **Download workspace backup** in the **⋯** menu to download the current query, or **Import file** in the editor to restore a backup.
 

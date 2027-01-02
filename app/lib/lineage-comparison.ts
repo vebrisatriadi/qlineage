@@ -49,7 +49,7 @@ export type AffectedOutput = {
   changes: { id: string; path: string[]; before: string; after: string; windowChanged?: boolean }[];
 };
 
-function indexItems<T extends ComparedItem>(items: T[]) {
+function indexItems<T extends { key: string }>(items: T[]) {
   const occurrences = new Map<string, number>();
   return new Map(items.map((item) => {
     const index = occurrences.get(item.key) ?? 0;
@@ -309,14 +309,47 @@ export function compareLineage(previous: ParseResult, current: ParseResult): Lin
   };
 }
 
-export function compareSqlVersions(baselineSql: string, nextSql: string, schema: RelationSchema = {}, dialect: SqlDialect = defaultSqlDialect) {
+function graphItems(result: ParseResult) {
+  const nodes = indexItems(result.nodes.map(node => ({ key: nodeKey(node), node })));
+  const keys = new Map([...nodes].map(([key, { node }]) => [node.id, key]));
+  const edges = indexItems(result.edges.map(edge => ({
+    key: JSON.stringify([keys.get(edge.from), keys.get(edge.to)]),
+    from: keys.get(edge.from)!, to: keys.get(edge.to)!,
+    description: edgeSnippet(edge) ?? edge.kind,
+  })));
+  return { nodes, edges };
+}
+
+export function compareGraph(previous: ParseResult, current: ParseResult, changes: LineageComparison) {
+  const before = graphItems(previous);
+  const after = graphItems(current);
+  const nodes = new Map([...before.nodes, ...after.nodes]);
+  const edges = new Map([...before.edges, ...after.edges]);
+  const nodeChanges = new Map(changes.nodes.map(c => [c.id, c.type]));
+  const edgeChanges = new Map(changes.relationships.map(c => [c.id, c.type]));
+  return {
+    columns: [
+      ...changes.outputColumns.map(change => ({ label: change.label, type: change.type })),
+      ...changes.affectedOutputs.map(output => ({ label: output.label, type: 'upstream' })),
+      ...changes.potentialOutputs.map(output => ({ label: output.label, type: 'rows' })),
+    ],
+    nodes: [...nodes].map(([id, { node }]) => ({
+      id, label: node.label, type: nodeChanges.get(id), kind: node.kind,
+      before: before.nodes.get(id)?.node.sql, after: after.nodes.get(id)?.node.sql,
+    })),
+    edges: [...edges].map(([id, edge]) => ({
+      id, ...edge, type: edgeChanges.get(id), before: before.edges.get(id)?.description, after: after.edges.get(id)?.description,
+    })),
+  };
+}
+
+export function compareSqlVersions(baselineSql: string, nextSql: string, schema: RelationSchema = {},
+  dialect: SqlDialect = defaultSqlDialect, baselineSchema = schema, baselineDialect = dialect) {
   const baselineErrors = validateSql(baselineSql);
   const nextErrors = validateSql(nextSql);
-  const comparison = baselineErrors.length || nextErrors.length
-    ? null
-    : compareLineage(
-      applyRelationSchema(parseSql(baselineSql, dialect), schema),
-      applyRelationSchema(parseSql(nextSql, dialect), schema),
-    );
-  return { baselineErrors, nextErrors, comparison };
+  if (baselineErrors.length || nextErrors.length) return { baselineErrors, nextErrors, comparison: null, graph: null };
+  const before = applyRelationSchema(parseSql(baselineSql, baselineDialect), baselineSchema);
+  const after = applyRelationSchema(parseSql(nextSql, dialect), schema);
+  const comparison = compareLineage(before, after);
+  return { baselineErrors, nextErrors, comparison, graph: compareGraph(before, after, comparison) };
 }

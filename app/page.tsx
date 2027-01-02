@@ -41,7 +41,7 @@ const structuredData = {
         'dbt model and source detection',
         'CTE and subquery mapping',
         'Join and column relationship detection',
-        'SQL version comparison',
+        'SQL version history and comparison',
       ],
     },
   ],
@@ -134,7 +134,7 @@ export default function Home() {
             </li>
             <li>
               <h3><Link href="/guide/compare-sql" prefetch={false}>Compare SQL versions</Link></h3>
-              <p>Review changes to filters, joins, and expressions. Follow an upstream change to the output columns it affects.</p>
+              <p>Save a query in <Link href="/guide/sql-version-history" prefetch={false}>version history</Link>, compare edits and trace their impact on output columns.</p>
             </li>
             <li>
               <h3><Link href="/guide/workspace-privacy" prefetch={false}>Keep SQL in your browser</Link></h3>
