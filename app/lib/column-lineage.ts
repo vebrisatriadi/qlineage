@@ -44,14 +44,49 @@ function addColumn(columns: ColumnTrace['columnsByNode'], id: string, name: stri
   columns.get(id)!.add(name);
 }
 
-function matchingColumns(scope: ProjectionScope, identifier: string) {
-  return scope.columns.flatMap((column, index) =>
-    column.identifier && sameIdentifier(column.identifier, identifier) ? [index] : []);
+// Keep duplicate positions. A quoted reference requires exact case, while
+// an unquoted reference folds only against other unquoted identifiers.
+function indexColumns(scope: ProjectionScope) {
+  const folded = new Map<string, number[]>();
+  const exact = new Map<string, number[]>();
+  const quoted = new Map<string, number[]>();
+  const wildcard = scope.columns.find(column => column.name === '*' && !column.identifier);
+  function add(map: Map<string, number[]>, name: string, position: number) {
+    const positions = map.get(name);
+    if (positions) positions.push(position);
+    else map.set(name, [position]);
+  }
+  scope.columns.forEach(({ identifier }, position) => {
+    if (!identifier) return;
+    const name = identifierName(identifier);
+    add(exact, name, position);
+    if (identifier === name) add(folded, name.toLowerCase(), position);
+    else add(quoted, name, position);
+  });
+  function matches(identifier: string) {
+    const name = identifierName(identifier);
+    if (identifier !== name) return exact.get(name) ?? [];
+    const ordinary = folded.get(name.toLowerCase()) ?? [];
+    const literal = quoted.get(name);
+    return literal ? [...ordinary, ...literal] : ordinary;
+  }
+  return { matches, wildcard };
 }
 
 function createColumnResolver(result: ParseResult) {
   const nodes = new Map(result.nodes.map((node) => [node.id, node]));
   const edges = new Map(result.edges.map((edge) => [JSON.stringify([edge.from, edge.to]), edge.id]));
+
+  // Each trace in Compare shares the same immutable projection scopes.
+  const indexes = new Map<ProjectionScope, ReturnType<typeof indexColumns>>();
+  function lookup(scope: ProjectionScope) {
+    let index = indexes.get(scope);
+    if (!index) {
+      index = indexColumns(scope);
+      indexes.set(scope, index);
+    }
+    return index;
+  }
 
   function resolve({ nodeId, index }: ProjectionLocation, role?: string) {
     const scope = result.projections.get(nodeId)!;
@@ -97,8 +132,10 @@ function createColumnResolver(result: ParseResult) {
         if (qualifier.length) return relation.qualifiers.some((value) => qualifiedMatch(value, qualifier));
         if (relation.outer || (relation.membershipOnly && !role)) return false;
         const projection = result.projections.get(relation.nodeId);
-        if (projection) return projection.columns.some((field) => field.name === '*' ||
-          (field.identifier && sameIdentifier(field.identifier, identifier)));
+        if (projection) {
+          const fields = lookup(projection);
+          return Boolean(fields.wildcard || fields.matches(identifier).length);
+        }
         const provided = result.sourceColumns?.get(relation.nodeId);
         return !provided || matchingSourceColumns(provided, identifier).length > 0;
       });
@@ -120,8 +157,9 @@ function createColumnResolver(result: ParseResult) {
           if (!edgeId || !qualified) continue;
           const upstream = result.projections.get(relation.nodeId);
           if (upstream) {
-            const indexes = matchingColumns(upstream, identifier);
-            if (indexes.length === 1) inputs.push({ kind: 'projection', nodeId: relation.nodeId, index: indexes[0], edgeId });
+            const fields = lookup(upstream);
+            const indexes = fields.matches(identifier);
+            if (!fields.wildcard && indexes.length === 1) inputs.push({ kind: 'projection', nodeId: relation.nodeId, index: indexes[0], edgeId });
             else issues.push({ context, reason: 'Ambiguous or missing USING column.' });
           } else {
             const schema = result.sourceColumns?.get(relation.nodeId);
@@ -160,9 +198,9 @@ function createColumnResolver(result: ParseResult) {
         continue;
       }
 
-      const matches = matchingColumns(upstream, identifier);
-      if (matches.length !== 1) {
-        const wildcard = upstream.columns.find((field) => field.name === '*');
+      const { matches: find, wildcard } = lookup(upstream);
+      const matches = find(identifier);
+      if (wildcard || matches.length !== 1) {
         issues.push({ context, reason: wildcard
           ? wildcard.issue ?? 'The upstream wildcard needs schema information.'
           : matches.length ? 'The upstream relation projects this name more than once.' : 'The upstream relation has no explicit projection with this name.' });
