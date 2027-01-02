@@ -259,3 +259,61 @@ test('recognizes changed window inputs to unchanged QUALIFY and limited ORDER BY
   const unrelated = base + " QUALIFY RANK() OVER (ORDER BY t) = 1 AND note = 'rn'";
   assert.deepEqual(compare(unrelated, unrelated.replace('region', 'country')).potentialOutputs, []);
 });
+
+test('moving a right-side LEFT JOIN predicate into WHERE can remove unmatched rows', () => {
+  const sql = 'SELECT o.id, c.name FROM orders o LEFT JOIN customers c ON c.id=o.customer_id AND c.active';
+  const result = compare(sql, sql.replace('AND c.active', 'WHERE c.active'));
+  assert.equal(result.relationships[0].after, 'LEFT JOIN\nON c.id=o.customer_id');
+  assert.match(result.relationships[0].impact.reason, /unmatched left/i);
+  assert.equal(result.filters[0].after, 'WHERE c.active');
+  assert.deepEqual(result.potentialOutputs.map(c => c.label), ['id', 'name']);
+  assert.deepEqual(result.affectedOutputs, []);
+});
+
+test('compares branch values separately from set membership and duplicate elimination', () => {
+  const sql = 'SELECT id, cost FROM sales UNION ALL SELECT id, price FROM refunds';
+  const union = compare(sql, sql.replace('price', 'amount'));
+  assert.deepEqual(union.affectedOutputs.map(c => c.label), ['cost']);
+  assert.deepEqual(union.potentialOutputs, []);
+  for (const op of ['EXCEPT', 'EXCEPT ALL', 'INTERSECT', 'INTERSECT ALL', 'UNION', 'UNION DISTINCT']) {
+    const before = sql.replace('UNION ALL', op);
+    const result = compare(before, before.replace('price', 'amount'));
+    assert.deepEqual(result.potentialOutputs.map(c => c.label), ['id', 'cost'], op);
+    assert.match(result.rowChanges[0].before, /price/);
+    assert.match(result.rowChanges[0].after, /amount/);
+    assert.deepEqual(result.affectedOutputs.map(c => c.label), op.startsWith('UNION') ? ['cost'] : []);
+    assert.deepEqual(compare(before, before.replace('price', 'PRICE /* unchanged */')).rowChanges, []);
+  }
+});
+
+test('tracks unchanged filters through renamed ranking columns without including unrelated expressions', () => {
+  const sql = `WITH ranked AS (SELECT id, amount, ROW_NUMBER() OVER w AS rn FROM orders
+    WINDOW w AS (PARTITION BY region ORDER BY placed_at)),
+    chosen AS (SELECT id, amount, rn AS pos FROM ranked)
+    SELECT id, amount FROM chosen WHERE pos = 1`;
+  const change = compare(sql, sql.replace('placed_at', 'shipped_at'));
+  assert.deepEqual(change.potentialOutputs.map(c => c.label), ['id', 'amount']);
+  assert.match(change.filters[0].before, /placed_at/);
+  assert.match(change.filters[0].after, /shipped_at/);
+  assert.deepEqual(change.affectedOutputs, []);
+  assert.deepEqual(compare(sql, sql.replace('id, amount', 'id, fee AS amount')).potentialOutputs, []);
+  const unfiltered = sql.replace(' WHERE pos = 1', '');
+  assert.deepEqual(compare(unfiltered, unfiltered.replace('placed_at', 'shipped_at')).potentialOutputs, []);
+});
+
+test('tracks changes to upstream sort inputs only when ranking selects rows', () => {
+  const sql = `WITH src AS (SELECT id, created_at AS ts, amount FROM orders),
+    ranked AS (SELECT id, amount, ROW_NUMBER() OVER (ORDER BY ts) AS rn FROM src)
+    SELECT id FROM ranked WHERE rn = 1`;
+  const result = compare(sql, sql.replace('created_at', 'paid_at'));
+  assert.deepEqual(result.potentialOutputs.map(c => c.label), ['id']);
+  assert.match(result.filters[0].after, /paid_at/);
+  assert.deepEqual(compare(sql, sql.replace('amount FROM orders', 'tax AS amount FROM orders')).filters, []);
+});
+
+test('ignores positional branch alias changes and unused membership tests', () => {
+  const sql = 'SELECT id FROM sales EXCEPT SELECT customer_id AS k FROM banned';
+  assert.deepEqual(compare(sql, sql.replace('AS k', 'AS tmp')).rowChanges, []);
+  const unused = 'WITH unused AS (' + sql + ') SELECT id FROM orders';
+  assert.deepEqual(compare(unused, unused.replace('customer_id', 'account_id')).potentialOutputs, []);
+});

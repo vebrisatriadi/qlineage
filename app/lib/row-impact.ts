@@ -1,3 +1,4 @@
+import { rowInputLocations } from './column-lineage.ts';
 import type { ParseResult } from './lineage-types';
 import { namedWindows, normalizeSql, selectClauses, sqlTokens, windowExpression } from './sql-syntax.ts';
 import type { SelectClause } from './sql-syntax';
@@ -56,9 +57,13 @@ export function comparisonScopes(result: ParseResult) {
     }
   }
 
-  return new Map(result.nodes.map((node) => {
+  const syntax = new Map(result.nodes.map(node => {
     const clauses = selectClauses(node.sql);
-    const windows = namedWindows(clauses);
+    return [node.id, { clauses, windows: namedWindows(clauses) }];
+  }));
+
+  return new Map(result.nodes.map((node) => {
+    const { clauses, windows } = syntax.get(node.id)!;
     const aliases = new Map<string, string>();
     const projectionWindows = result.projections.get(node.id)?.columns.map((column) => {
       const window = windowExpression(column.expression, windows);
@@ -79,16 +84,31 @@ export function comparisonScopes(result: ParseResult) {
       }
       return { kind: 'rows', path, reason: reasons[operation] };
     }
-    function windowContext({ clause, sql, branch }: SelectClause) {
-      if (branch !== 1 || (clause !== 'QUALIFY' && clause !== 'ORDER BY')) return;
-      const definition = windowExpression(sql, windows)?.expression;
-      const bindings = referencedWindows(sql, aliases);
-      if (bindings || (definition && definition !== sql)) {
-        return [bindings, definition ?? sql].filter(Boolean).join('\n');
+    function clauseContext({ clause, sql, branch }: SelectClause) {
+      const localWindow = branch === 1 && (clause === 'QUALIFY' || clause === 'ORDER BY');
+      const definition = localWindow ? windowExpression(sql, windows)?.expression : undefined;
+      const bindings = localWindow ? referencedWindows(sql, aliases) : undefined;
+      const context: string[] = [];
+      if (bindings) context.push(bindings);
+
+      // UNION ALL concatenates rows without comparing the projected values.
+      const membership = clause === 'SET' && !/^union\s+all\b/i.test(sql);
+      const set = result.projections.get(node.id)?.set;
+      const positional = membership && set && !/by\s+name/i.test(set.operators[branch - 1]);
+      if (membership || isFilter(clause) || clause === 'GROUP BY' || clause === 'ORDER BY') {
+        for (const { nodeId, index } of rowInputLocations(result, node.id, clause, branch)) {
+          const column = result.projections.get(nodeId)!.columns[index];
+          const expression = windowExpression(column.expression, syntax.get(nodeId)!.windows)?.expression ?? column.expression;
+          const field = positional && set.ids.includes(nodeId) ? '#' + (index + 1) : column.name;
+          context.push(labels.get(nodeId) + '.' + field + ' = ' + expression);
+        }
+      }
+      if (context.length || (definition && definition !== sql)) {
+        return [...context, definition ?? sql].join('\n');
       }
     }
 
-    return [node.id, { clauses, projectionWindows, impact, windowContext }];
+    return [node.id, { clauses, projectionWindows, impact, clauseContext }];
   }));
 }
 

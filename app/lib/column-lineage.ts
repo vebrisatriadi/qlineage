@@ -223,6 +223,47 @@ function getColumnResolver(result: ParseResult) {
   return resolver;
 }
 
+// Clause controls are shared by all projections in a SELECT. Follow only
+// their value inputs so an unrelated output cannot change the predicate.
+export function rowInputLocations(result: ParseResult, nodeId: string, role: string, branch: number) {
+  const scope = result.projections.get(nodeId);
+  if (!scope?.columns.length) return [];
+  const { resolve } = getColumnResolver(result);
+  const pending: ProjectionLocation[] = [];
+  if (role === 'SET' && scope.set) {
+    // The first operator consumes the first two branches. Later operators
+    // also consume the accumulated rows from preceding UNION ALL branches.
+    for (const id of scope.set.ids.slice(0, branch + 1)) {
+      result.projections.get(id)?.columns.forEach((_, index) => pending.push({ nodeId: id, index }));
+    }
+  } else {
+    for (const input of resolve({ nodeId, index: 0 }, role).inputs) {
+      if (input.kind === 'projection') pending.push(input);
+    }
+  }
+  const seen = new Set<string>();
+  const locations: ProjectionLocation[] = [];
+  for (const location of pending) {
+    const key = projectionKey(location);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    locations.push(location);
+    const column = result.projections.get(location.nodeId)!.columns[location.index];
+    // Only controls local to this expression affect its value. Re-entering
+    // the scope's WHERE or ORDER BY would mix unrelated outputs into it.
+    const roles = new Set<string | undefined>([undefined]);
+    for (const { role } of column.controls ?? []) {
+      if (role.startsWith('Window ') || role === 'Aggregate order' || role === 'FILTER') roles.add(role);
+    }
+    for (const role of roles) {
+      for (const input of resolve(location, role).inputs) {
+        if (input.kind === 'projection') pending.push(input);
+      }
+    }
+  }
+  return locations;
+}
+
 export function traceColumn(result: ParseResult, nodeId: string, columnIndex: number, includeControls = false): ColumnLineage | null {
   const root = result.projections.get(nodeId)?.columns[columnIndex];
   if (!root) return null;
